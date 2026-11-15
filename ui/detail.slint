@@ -1,0 +1,451 @@
+// One job, close up: its history (each run's files and failures), its old versions (search,
+// restore, save as) and its settings (the job form).
+
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme, Type, Icons, Icon, Chamfer, Button, ButtonKind, IconButton, Field, Segmented, SectionLabel, ProgressBar } from "@vibeware";
+import { JobRow, RunRow, FileLine, HitRow, VersionRow, Fmt, Form } from "types.slint";
+import { AppIcons, States } from "glyph.slint";
+import { JobForm } from "form.slint";
+import { Route } from "jobs.slint";
+
+component Empty inherits Text {
+    horizontal-alignment: center;
+    vertical-alignment: center;
+    wrap: word-wrap;
+    min-height: self.preferred-height; // shown through `if` (Slint 1.18.1 measures it as one line)
+    font-size: Type.small;
+    color: Theme.ink-3;
+}
+
+component RunLine inherits Rectangle {
+    in property <RunRow> run;
+    in property <bool> selected;
+    callback picked();
+    height: 44px;
+    accessible-role: list-item;
+    accessible-label: root.run.when;
+    accessible-description: root.run.summary;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.picked(); }
+    background: root.selected ? Theme.accent-soft : ta.has-hover ? Theme.surface-2 : transparent;
+    if root.selected: Rectangle { x: 0; width: 2px; background: Theme.accent; }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line.with-alpha(0.6); }
+    ta := TouchArea { clicked => { root.picked(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Icon { path: States.icon(root.run.state); tint: States.colour(root.run.state); }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.run.when; accessible-role: none; font-family: Type.mono; font-size: Type.small; color: Theme.ink; horizontal-stretch: 1; }
+                Text { text: root.run.duration; accessible-role: none; font-family: Type.mono; font-size: Type.small; color: Theme.ink-3; }
+            }
+            Text {
+                text: root.run.summary;
+                accessible-role: none;
+                font-size: Type.small;
+                color: root.run.state == 4 ? Theme.danger-text : root.run.state == 3 ? Theme.warn-text : Theme.ink-2;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+component FileRow inherits Rectangle {
+    in property <FileLine> line;
+    height: 22px;
+    accessible-role: list-item;
+    accessible-label: root.line.path;
+    accessible-description: root.line.kind + (root.line.note != "" ? ": " + root.line.note : "");
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        Text {
+            text: root.line.kind;
+            accessible-role: none;
+            width: 56px;
+            font-family: Type.mono;
+            font-size: Type.small;
+            color: root.line.bad ? Theme.danger-text : root.line.kind == "removed" ? Theme.warn-text : Theme.ink-3;
+            vertical-alignment: center;
+        }
+        Text { text: root.line.path; accessible-role: none; font-family: Type.mono; font-size: Type.small; color: Theme.ink; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+        if root.line.note != "": Text { text: root.line.note; accessible-role: none; font-size: Type.small; color: root.line.bad ? Theme.danger-text : Theme.ink-3; overflow: elide; vertical-alignment: center; max-width: 320px; }
+    }
+}
+
+component HitLine inherits Rectangle {
+    in property <HitRow> hit;
+    in property <bool> selected;
+    callback picked();
+    height: 40px;
+    accessible-role: list-item;
+    accessible-label: root.hit.name;
+    accessible-description: root.hit.dir + ", " + root.hit.detail;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.picked(); }
+    background: root.selected ? Theme.accent-soft : ta.has-hover ? Theme.surface-2 : transparent;
+    if root.selected: Rectangle { x: 0; width: 2px; background: Theme.accent; }
+    ta := TouchArea { clicked => { root.picked(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Icon { path: Icons.file; tint: Theme.ink-3; }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 1px;
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.hit.name; accessible-role: none; font-size: Type.small; color: Theme.ink; overflow: elide; horizontal-stretch: 1; }
+                Text { text: root.hit.detail; accessible-role: none; font-size: Type.small; color: Theme.ink-3; }
+            }
+            Text { text: root.hit.dir; accessible-role: none; font-family: Type.mono; font-size: Type.small; color: Theme.ink-3; overflow: elide; }
+        }
+    }
+}
+
+component VersionLine inherits Rectangle {
+    in property <VersionRow> version;
+    in property <bool> inert;
+    callback restore();
+    callback save-as();
+    callback reveal();
+    height: 36px;
+    accessible-role: list-item;
+    accessible-label: root.version.when;
+    accessible-description: root.version.size;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line.with-alpha(0.6); }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 8px;
+        spacing: 4px;
+        Text { text: root.version.when; accessible-role: none; font-family: Type.mono; font-size: Type.small; color: Theme.ink; vertical-alignment: center; width: 150px; }
+        Text { text: root.version.size; accessible-role: none; font-family: Type.mono; font-size: Type.small; color: Theme.ink-3; vertical-alignment: center; horizontal-stretch: 1; horizontal-alignment: right; }
+        Rectangle { width: 8px; }
+        VerticalLayout {
+            alignment: center;
+            Button { inert: root.inert; text: "Restore"; icon: AppIcons.restore; label: "Restore " + root.version.when; tooltip: "Put it back into the backup"; clicked => { root.restore(); } }
+        }
+        VerticalLayout {
+            alignment: center;
+            Button { inert: root.inert; text: "Save as"; kind: ButtonKind.ghost; label: "Save " + root.version.when + " as"; tooltip: "Save a copy anywhere (the source too)"; clicked => { root.save-as(); } }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton { inert: root.inert; icon: Icons.folder-open; label: "Show " + root.version.when + " in Explorer"; tooltip: "Show in Explorer"; clicked => { root.reveal(); } }
+        }
+    }
+}
+
+export component DetailPage inherits Rectangle {
+    in property <JobRow> job;
+    in-out property <int> tab;
+    in property <bool> inert;
+    // History.
+    in property <[RunRow]> runs;
+    in property <int> run-index: -1;
+    in property <RunRow> run;
+    in property <[FileLine]> files;
+    in property <string> files-note;
+    // Old versions.
+    in-out property <string> query;
+    in property <bool> searching;
+    in property <string> hits-note;
+    // What the search could not read (a backup that did not answer): said instead of "none".
+    in property <string> hits-problem;
+    in property <[HitRow]> hits;
+    in property <int> hit-index: -1;
+    in property <string> hit-path;
+    in property <[VersionRow]> versions;
+    callback back();
+    callback run-now();
+    callback cancel();
+    callback open-backup();
+    callback tab-picked(int);
+    callback run-picked(int);
+    callback query-edited(string);
+    callback hit-picked(int);
+    callback restore(int);
+    callback save-as(int);
+    callback reveal(int);
+    callback save();
+    callback revert();
+    callback remove();
+
+    accessible-role: groupbox;
+    accessible-label: root.job.name;
+
+    VerticalLayout {
+        // ---- header ----
+        Rectangle {
+            height: 68px;
+            background: Theme.bg;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 14px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    IconButton { inert: root.inert; icon: AppIcons.back; label: "Back to all backups"; tooltip: "All backups (Esc)"; clicked => { root.back(); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Icon { path: States.icon(root.job.state); tint: States.colour(root.job.state); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text { text: root.job.name; font-size: Type.body; font-weight: Type.strong; color: Theme.ink; overflow: elide; }
+                    Route { source: root.job.source; dest: root.job.dest; }
+                    Text {
+                        text: root.job.line + (root.job.next != "" ? "  ·  " + root.job.next : "");
+                        font-size: Type.small;
+                        color: root.job.state == 4 ? Theme.danger-text : root.job.state == 3 ? Theme.warn-text : Theme.ink-3;
+                        overflow: elide;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        inert: root.inert;
+                        text: root.job.running ? "Cancel" : "Back up now";
+                        icon: root.job.running ? Icons.stop : AppIcons.backup;
+                        kind: root.job.running ? ButtonKind.secondary : ButtonKind.primary;
+                        label: root.job.running ? "Cancel" : "Back up now";
+                        clicked => {
+                            if (root.job.running) {
+                                root.cancel();
+                            } else {
+                                root.run-now();
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button { inert: root.inert; text: "Open backup"; icon: Icons.folder-open; tooltip: "The backup folder in Explorer"; clicked => { root.open-backup(); } }
+                }
+            }
+            if root.job.progress > -1.5: ProgressBar { y: parent.height - 3px; width: parent.width; value: root.job.progress; }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+        }
+
+        // ---- tabs ----
+        Rectangle {
+            height: 44px;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: center;
+                    Segmented {
+                        inert: root.inert;
+                        label: "View";
+                        options: ["History", "Old versions", "Settings"];
+                        selected: root.tab;
+                        controlled: true;
+                        changed(i) => { root.tab-picked(i); }
+                    }
+                }
+                if root.tab == 1: VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Field {
+                        inert: root.inert;
+                        a11y-name: "Search old versions";
+                        placeholder: "Search old versions by file name";
+                        text <=> root.query;
+                        edited(t) => { root.query-edited(t); }
+                    }
+                }
+                if root.tab != 1: Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.tab == 0 ? (root.runs.length == 1 ? "1 run" : root.runs.length + " runs") : root.tab == 1 ? root.hits-note : "";
+                        font-size: Type.small;
+                        color: Theme.ink-3;
+                    }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+        }
+
+        // ---- History ----
+        if root.tab == 0: HorizontalLayout {
+            vertical-stretch: 1;
+            Rectangle {
+                // 380 px, narrower in a small window: the right pane needs ~420 px for a version row.
+                min-width: 280px; preferred-width: 380px; max-width: 380px;
+                if root.runs.length > 0: ListView {
+                    for r[i] in root.runs: RunLine {
+                        run: r;
+                        selected: i == root.run-index;
+                        picked => { root.run-picked(i); }
+                    }
+                }
+                if root.runs.length == 0: Empty { text: "No runs yet."; }
+            }
+            Rectangle { width: 1px; background: Theme.line; }
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 420px;
+                background: Theme.bg;
+                if root.run-index >= 0: VerticalLayout {
+                    padding-top: 12px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                Icon { path: States.icon(root.run.state); tint: States.colour(root.run.state); }
+                            }
+                            Text { text: root.run.when; font-family: Type.mono; font-size: Type.body; font-weight: Type.strong; color: Theme.ink; vertical-alignment: center; }
+                            Text { text: root.run.duration; font-family: Type.mono; font-size: Type.small; color: Theme.ink-3; vertical-alignment: center; horizontal-stretch: 1; }
+                        }
+                        // These sit in an `if` row: Slint 1.18.1 measures it at its one-line
+                        // width, so each wrapped Text floors its own height.
+                        Text { text: root.run.summary; font-size: Type.small; color: Theme.ink-2; wrap: word-wrap; min-height: self.preferred-height; }
+                        if root.run.message != "": Text {
+                            text: root.run.message;
+                            font-size: Type.small;
+                            wrap: word-wrap;
+                            min-height: self.preferred-height;
+                            color: root.run.state == 4 ? Theme.danger-text : root.run.state == 3 ? Theme.warn-text : Theme.ink-2;
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        SectionLabel { text: root.files-note; }
+                    }
+                    if root.files.length > 0: ListView {
+                        vertical-stretch: 1;
+                        for f in root.files: FileRow { line: f; }
+                    }
+                    if root.files.length == 0: Empty { vertical-stretch: 1; text: "No file list for this run."; }
+                }
+                if root.run-index < 0: Empty { text: root.runs.length > 0 ? "Pick a run to see its files." : ""; }
+            }
+        }
+
+        // ---- Old versions ----
+        if root.tab == 1: HorizontalLayout {
+            vertical-stretch: 1;
+            Rectangle {
+                // 380 px, narrower in a small window: the right pane needs ~420 px for a version row.
+                min-width: 280px; preferred-width: 380px; max-width: 380px;
+                if root.hits.length > 0: ListView {
+                    for h[i] in root.hits: HitLine {
+                        hit: h;
+                        selected: i == root.hit-index;
+                        picked => { root.hit-picked(i); }
+                    }
+                }
+                if root.hits.length == 0: Empty {
+                    text: root.searching ? "Searching…" : root.hits-problem != "" ? root.hits-problem : root.query != "" ? "No old versions match." : "No old versions yet. When a run replaces or removes a file, the old copy lands here.";
+                }
+            }
+            Rectangle { width: 1px; background: Theme.line; }
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 420px;
+                background: Theme.bg;
+                if root.hit-index >= 0: VerticalLayout {
+                    padding-top: 12px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 4px;
+                        Text { text: root.hit-path; font-family: Type.mono; font-size: Type.small; color: Theme.ink; overflow: elide; }
+                        Text {
+                            text: "Restore puts a version back into the backup (what is there now becomes an old version too). Save as puts a copy anywhere, your source folder included.";
+                            font-size: Type.small;
+                            color: Theme.ink-3;
+                            wrap: word-wrap;
+                            min-height: self.preferred-height; // in an `if` row (Slint 1.18.1)
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        SectionLabel { text: root.versions.length == 1 ? "1 version" : root.versions.length + " versions, newest first"; }
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for v[i] in root.versions: VersionLine {
+                            version: v;
+                            inert: root.inert;
+                            restore => { root.restore(i); }
+                            save-as => { root.save-as(i); }
+                            reveal => { root.reveal(i); }
+                        }
+                    }
+                }
+                if root.hit-index < 0 && root.hits.length > 0: Empty { text: "Pick a file to see its versions."; }
+            }
+        }
+
+        // ---- Settings ----
+        if root.tab == 2: VerticalLayout {
+            vertical-stretch: 1;
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: 18px;
+                    alignment: start;
+                    HorizontalLayout {
+                        alignment: start;
+                        JobForm { inert: root.inert; width: Math.min(640px, root.width - 36px); }
+                    }
+                }
+            }
+            Rectangle {
+                height: 52px;
+                background: Theme.bg;
+                Rectangle { y: 0; height: 1px; background: Theme.line; }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Button { inert: root.inert; text: "Remove backup"; icon: Icons.trash; kind: ButtonKind.ghost; tooltip: "Remove the job (the backup folder stays)"; clicked => { root.remove(); } }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        Button { inert: root.inert; text: "Revert"; kind: ButtonKind.ghost; enabled: Form.dirty; clicked => { root.revert(); } }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button { inert: root.inert; text: "Save"; kind: ButtonKind.primary; enabled: Form.dirty && Form.can-save; clicked => { root.save(); } }
+                    }
+                }
+            }
+        }
+    }
+}

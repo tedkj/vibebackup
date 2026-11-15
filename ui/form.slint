@@ -1,0 +1,238 @@
+// The job form: in the New backup dialog and on a job's Settings tab. It lays out; Rust reads
+// the fields, checks them, packs the exclusion chips into lines and writes the notes.
+
+import { Theme, Type, Icons, Icon, Chamfer, Button, ButtonKind, IconButton, Field, Checkbox, Segmented, Select } from "@vibeware";
+import { ChipLine, Note, Form } from "types.slint";
+
+component Label inherits Text {
+    width: 92px;
+    horizontal-alignment: right;
+    vertical-alignment: center;
+    font-size: Type.small;
+    color: Theme.ink-2;
+}
+
+component Hint inherits Text {
+    vertical-alignment: center;
+    font-size: Type.small;
+    color: Theme.ink-3;
+    overflow: elide;
+    horizontal-stretch: 1;
+}
+
+component ChipView inherits Rectangle {
+    in property <string> text;
+    in property <bool> inert;
+    callback remove();
+    height: 22px;
+    width: lay.preferred-width;
+    Chamfer {
+        width: 100%;
+        height: 100%;
+        cut: 4px;
+        fill: Theme.surface-2;
+        stroke: Theme.line;
+    }
+    lay := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 3px;
+        spacing: 2px;
+        Text { text: root.text; font-family: Type.mono; font-size: Type.small; color: Theme.ink; vertical-alignment: center; }
+        Rectangle {
+            width: 18px;
+            accessible-role: button;
+            accessible-label: "Remove " + root.text;
+            accessible-action-default => { root.remove(); }
+            background: xa.has-hover ? Theme.surface-3 : transparent;
+            Icon { x: 1px; y: 3px; path: Icons.x; tint: xa.has-hover ? Theme.ink : Theme.ink-3; }
+            xa := TouchArea { enabled: !root.inert; clicked => { root.remove(); } }
+        }
+    }
+}
+
+// The chip field: its text is cleared when Rust says it was added (`seq` bumped).
+component AddField inherits Field {
+    in property <int> seq;
+    changed seq => { self.text = ""; }
+}
+
+export component JobForm inherits VerticalLayout {
+    in property <bool> inert;
+
+    spacing: 10px;
+
+    HorizontalLayout {
+        spacing: 12px;
+        Label { text: "Back up"; }
+        Field { min-width: 120px; mono: true; inert: root.inert; a11y-name: "Source folder"; placeholder: "the folder to back up"; text <=> Form.source; edited => { Form.changed(); } escaped => { Form.field-escaped(0) } }
+        Button { inert: root.inert; text: "Browse"; label: "Browse for the source folder"; icon: Icons.folder; clicked => { Form.browse(0); } }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Label { text: "Into"; }
+        Field { min-width: 120px; mono: true; inert: root.inert; a11y-name: "Destination folder"; placeholder: "D:\\Backup, or \\\\server\\share\\folder"; text <=> Form.dest; edited => { Form.changed(); } escaped => { Form.field-escaped(1) } }
+        Button { inert: root.inert; text: "Browse"; label: "Browse for the destination folder"; icon: Icons.folder; clicked => { Form.browse(1); } }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Label { text: "Name"; }
+        Field { inert: root.inert; a11y-name: "Name"; placeholder: "the source folder's name"; text <=> Form.name; edited => { Form.changed(); } escaped => { Form.field-escaped(2) } }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Label { text: "Mode"; }
+        Segmented {
+            inert: root.inert;
+            label: "Mode";
+            options: ["Mirror", "Copy"];
+            selected <=> Form.mode;
+            changed => { Form.changed(); }
+        }
+        Hint { text: Form.mode == 0 ? "an exact copy; what you delete goes to old versions" : "new and changed files only; nothing is ever removed"; }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Label { text: "When"; }
+        Select {
+            inert: root.inert;
+            label: "Schedule";
+            width: 150px;
+            options: ["Every 15 minutes", "Every 30 minutes", "Every hour", "Every 2 hours", "Every 6 hours", "Daily at", "Manual only"];
+            selected <=> Form.schedule;
+            changed => { Form.changed(); }
+        }
+        if Form.schedule == 5: Field {
+            inert: root.inert;
+            a11y-name: "Time of day";
+            width: 64px;
+            horizontal-stretch: 0;
+            mono: true;
+            placeholder: "03:00";
+            text <=> Form.time;
+            edited => { Form.changed(); }
+            escaped => { Form.field-escaped(3) }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Text { text: "Keep old versions"; font-size: Type.small; color: Theme.ink-2; vertical-alignment: center; }
+        Select {
+            inert: root.inert;
+            label: "Keep old versions";
+            width: 100px;
+            options: ["7 days", "30 days", "90 days", "1 year", "Forever"];
+            selected <=> Form.keep;
+            changed => { Form.changed(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Label { text: "Safety stop"; }
+        Select {
+            inert: root.inert;
+            label: "Safety stop";
+            width: 150px;
+            options: ["500 files or 25 %", "5 000 files or 50 %", "Never"];
+            selected <=> Form.safety;
+            changed => { Form.changed(); }
+        }
+        Hint { text: Form.safety == 2 ? "no question, however much a run would remove" : "a run that would remove or replace more asks first"; }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Label { text: "Leave out"; vertical-alignment: top; height: 22px; }
+        VerticalLayout {
+            spacing: 4px;
+            horizontal-stretch: 1;
+            for line in Form.chips: HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+                for c in line.chips: ChipView {
+                    text: c.text;
+                    inert: root.inert;
+                    remove => { Form.chip-remove(c.index); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                add := AddField {
+                    inert: root.inert;
+                    a11y-name: "Leave out also";
+                    placeholder: "a folder name or *.ext";
+                    mono: true;
+                    seq: Form.chip-seq;
+                    accepted(t) => { Form.chip-add(t); }
+                    // Its saved text is none: Escape empties it, or goes on up when it is empty.
+                    escaped => {
+                        if (self.text == "") {
+                            return false;
+                        }
+                        self.text = "";
+                        true
+                    }
+                }
+                Button { inert: root.inert; text: "Add"; label: "Add to left out"; clicked => { Form.chip-add(add.text); } }
+                Button { inert: root.inert; text: "Developer folders"; tooltip: "node_modules, target, dist, .next and the other rebuildable ones (not .git)"; enabled: !Form.has-dev; clicked => { Form.developer(); } }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle { width: 92px; }
+        VerticalLayout {
+            spacing: 6px;
+            Checkbox {
+                inert: root.inert;
+                text: "Ignore exact one-hour time differences (FAT drives after a DST change)";
+                checked <=> Form.hour-tolerance;
+                toggled => { Form.changed(); }
+            }
+            if Form.show-autostart: Checkbox {
+                inert: root.inert;
+                text: "Start VibeBackup with Windows, in the tray";
+                checked <=> Form.autostart;
+            }
+        }
+    }
+    if Form.confirm != "": HorizontalLayout {
+        spacing: 12px;
+        Rectangle { width: 92px; }
+        VerticalLayout {
+            spacing: 6px;
+            horizontal-stretch: 1;
+            // In an `if` row: Slint 1.18.1 measures it at its one-line width, so it floors itself.
+            Text { text: Form.confirm; wrap: word-wrap; min-height: self.preferred-height; font-size: Type.small; color: Theme.warn-text; }
+            Checkbox {
+                inert: root.inert;
+                text: "Use this folder anyway";
+                checked <=> Form.confirmed;
+                toggled => { Form.changed(); }
+            }
+        }
+    }
+    if Form.notes.length > 0: HorizontalLayout {
+        spacing: 12px;
+        Rectangle { width: 92px; }
+        VerticalLayout {
+            spacing: 3px;
+            horizontal-stretch: 1;
+            for n in Form.notes: HorizontalLayout {
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: start;
+                    Icon {
+                        path: n.kind == 2 || n.kind == 1 ? Icons.alert : n.kind == 3 ? Icons.check : Icons.info;
+                        tint: n.kind == 2 ? Theme.danger : n.kind == 1 ? Theme.warn : n.kind == 3 ? Theme.ok : Theme.ink-3;
+                    }
+                }
+                Text {
+                    text: n.text;
+                    wrap: word-wrap;
+                    // In a `for` row: Slint 1.18.1 measures it as one line; this floors it.
+                    min-height: self.preferred-height;
+                    horizontal-stretch: 1;
+                    font-size: Type.small;
+                    color: n.kind == 2 ? Theme.danger-text : n.kind == 1 ? Theme.warn-text : Theme.ink-2;
+                }
+            }
+        }
+    }
+}

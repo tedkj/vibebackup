@@ -1,0 +1,106 @@
+// What Rust hands the window. States everywhere: 0 not yet, 1 ok, 2 running, 3 warn, 4 error,
+// 5 paused.
+
+export struct JobRow {
+    id: string,
+    name: string,
+    source: string,
+    dest: string,
+    state: int,
+    // The result in words ("Backed up 12 minutes ago"), or the progress while it runs.
+    line: string,
+    // "Next 14:00", "Manual only", "Paused".
+    next: string,
+    // The last runs, oldest first, as states (1 ok, 3 warn, 4 error).
+    ticks: [int],
+    // 0..1 while copying, -1 working (size unknown yet), below -1 not running.
+    progress: float,
+    held: bool,
+    paused: bool,
+    running: bool,
+}
+
+export struct RunRow {
+    id: string,
+    when: string,
+    state: int,
+    summary: string,
+    duration: string,
+    message: string,
+}
+
+export struct FileLine {
+    kind: string,
+    path: string,
+    note: string,
+    bad: bool,
+}
+
+export struct HitRow {
+    name: string,
+    dir: string,
+    detail: string,
+}
+
+export struct VersionRow {
+    when: string,
+    size: string,
+}
+
+export struct Chip {
+    text: string,
+    index: int,
+}
+
+export struct ChipLine {
+    chips: [Chip],
+}
+
+// kind: 0 info, 1 warn, 2 error, 3 ok.
+export struct Note {
+    text: string,
+    kind: int,
+}
+
+// Text helpers only Rust can do (the window cannot cut a string): paths elided in the middle.
+export global Fmt {
+    pure callback elide(string, int) -> string;
+    // Cascadia Mono's advance at 12 px: how many characters fit a width.
+    out property <length> mono-advance: 7.03px;
+}
+
+// The job form's state: one form at a time (the New backup dialog, or a job's Settings tab).
+// Rust fills it, hears every edit, and reads it back to check and save.
+export global Form {
+    in-out property <string> source;
+    in-out property <string> dest;
+    in-out property <string> name;
+    in-out property <int> mode;
+    in-out property <int> schedule: 2;
+    in-out property <string> time: "03:00";
+    in-out property <int> keep: 1;
+    in-out property <int> safety;
+    in-out property <bool> hour-tolerance;
+    in property <[ChipLine]> chips;
+    // Bumped when a typed exclusion was taken (the field empties).
+    in property <int> chip-seq;
+    in property <bool> has-dev;
+    in-out property <bool> autostart: true;
+    in property <bool> show-autostart;
+    in property <string> confirm;
+    in-out property <bool> confirmed;
+    in property <[Note]> notes;
+    in property <bool> can-save;
+    in property <bool> dirty;
+    in property <bool> dry-busy;
+    callback changed();
+    callback browse(int);
+    callback chip-add(string);
+    callback chip-remove(int);
+    callback developer();
+    callback dry-run();
+    // Escape in field `which` (0 source, 1 destination, 2 name, 3 time of day): true
+    // when Rust put the field's saved text back (the Escape goes no further); false when there
+    // was nothing to put back (it goes on up: a dialog cancels, a job's page goes back).
+    callback field-escaped(int) -> bool;
+}

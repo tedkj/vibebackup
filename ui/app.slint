@@ -1,0 +1,376 @@
+// VibeBackup's main window. Layout and drawing only; every decision is made in Rust.
+
+import { Theme, Type, Icons, Icon, Chamfer, IconButton, Button, ButtonKind, TipLayer, Toast, ToastKind, Menu, MenuEntry } from "@vibeware";
+import { Brand, AboutDialog, CheckRow } from "brand.slint";
+import { JobRow, RunRow, FileLine, HitRow, VersionRow, Chip, ChipLine, Note, Fmt, Form } from "types.slint";
+import { StatusCard, JobList, EmptyState } from "jobs.slint";
+import { DetailPage } from "detail.slint";
+import { AppIcons } from "glyph.slint";
+import { JobDialog, ConfirmDialog } from "dialogs.slint";
+
+export { JobRow, RunRow, FileLine, HitRow, VersionRow, Chip, ChipLine, Note, Fmt, Form }
+
+export struct ToastItem {
+    id: int,
+    text: string,
+    kind: ToastKind,
+    action: string,
+}
+
+export component AppWindow inherits Window {
+    title: "VibeBackup";
+    icon: @image-url("../assets/app-128.png");
+    preferred-width: 1000px;
+    preferred-height: 640px;
+    min-width: 760px;
+    min-height: 560px;
+    background: Theme.surface;
+    default-font-family: Type.ui;
+    default-font-size: Type.small;
+    default-font-weight: Type.regular;
+
+    in property <string> version;
+    in property <string> status-left;
+    in property <string> status-right;
+    in property <[ToastItem]> toasts;
+    in-out property <bool> about-open;
+    // About's version line and its install check (the controller's words and states).
+    in property <string> about-line;
+    in property <[CheckRow]> check-rows;
+    in property <bool> checking;
+    in property <bool> checked;
+    in property <bool> autostart-on;
+
+    // ---- the first screen ----
+    in property <int> page;              // 0 all backups, 1 one job
+    in property <int> status-state;
+    in property <string> status-headline;
+    in property <string> status-sub;
+    in property <bool> status-can-run;
+    in property <bool> status-running;
+    in property <[JobRow]> jobs;
+
+    // ---- one job ----
+    in property <JobRow> detail;
+    in property <int> tab;
+    in property <[RunRow]> runs;
+    in property <int> run-index: -1;
+    in property <RunRow> run;
+    in property <[FileLine]> files;
+    in property <string> files-note;
+    in-out property <string> query;
+    in property <bool> searching;
+    in property <string> hits-note;
+    in property <string> hits-problem;
+    in property <[HitRow]> hits;
+    in property <int> hit-index: -1;
+    in property <string> hit-path;
+    in property <[VersionRow]> versions;
+
+    // ---- dialogs ----
+    in property <bool> job-dialog-open;
+    in property <bool> confirm-open;
+    in property <string> confirm-title;
+    in property <string> confirm-body;
+    in property <string> confirm-ok: "OK";
+    in property <bool> confirm-danger;
+
+    out property <bool> dialog-open: root.job-dialog-open || root.confirm-open || root.about-open;
+    // Drawn bottom to top: the job dialog, about, the confirm. Only the top one takes keys.
+    property <bool> job-top: !root.confirm-open && !root.about-open;
+    property <bool> about-top: !root.confirm-open;
+
+    callback toggle-theme();
+    // About: "Check this install" pressed (the controller runs it on a worker, once at a time),
+    // and the website link.
+    callback check-install();
+    callback open-site();
+    callback toast-action(int);
+    callback toast-dismissed(int);
+    // The last dialog closed: toasts behind it get their full time again.
+    callback dialogs-closed();
+    callback copy-text(string) -> bool;
+    callback app-menu(int);
+    callback run-all();
+    callback cancel-all();
+    callback add-job();
+    callback open-job(int);
+    callback run-job(int);
+    callback cancel-job(int);
+    callback pause-job(int);
+    callback run-anyway(int);
+    callback job-menu(int, int);
+    callback back();
+    callback detail-run();
+    callback detail-cancel();
+    callback open-backup();
+    callback tab-picked(int);
+    callback run-picked(int);
+    callback query-edited(string);
+    callback hit-picked(int);
+    callback restore(int);
+    callback save-as(int);
+    callback reveal(int);
+    callback settings-save();
+    callback settings-revert();
+    callback remove-job();
+    callback job-dialog-save();
+    callback job-dialog-cancel();
+    callback confirm-accepted();
+    callback confirm-cancelled();
+
+    property <int> menu-job: -1;
+    property <length> menu-x;
+    property <length> menu-y;
+
+    // Every popup, before a dialog takes the keyboard (closing one later would hand the focus
+    // back to whatever had it before the popup).
+    function close-popups() {
+        job-menu.close();
+        app-menu.close();
+    }
+
+    // The window's own keys (Escape: back to all backups). It has the keyboard whenever nothing
+    // inside wants it.
+    init => { keys.focus(); }
+    changed page => { keys.focus(); }
+    changed dialog-open => {
+        if (!root.dialog-open) {
+            keys.focus();
+            root.dialogs-closed();
+        }
+    }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        // The window's key catcher is no Tab stop: a Tab past a dialog's last button must not land
+        // here, where Escape would not reach the dialog (About v2 has three stops; 2026-11-04).
+        focus-on-tab-navigation: false;
+        key-pressed(e) => {
+            if (e.text == Key.Escape && root.page == 1 && !root.dialog-open) {
+                root.back();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            // ---- the bar ----
+            Rectangle {
+                height: 48px;
+                background: Theme.bg;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    Brand {}
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        mb := IconButton {
+                            icon: Icons.settings;
+                            label: "Menu";
+                            tooltip: "Settings";
+                            inert: root.dialog-open;
+                            clicked => { app-menu.show(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: Icons.theme;
+                            label: "Theme";
+                            tooltip: Theme.dark ? "Light theme" : "Dark theme";
+                            inert: root.dialog-open;
+                            clicked => { root.toggle-theme(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: Icons.info;
+                            label: "About";
+                            tooltip: "About VibeBackup";
+                            inert: root.dialog-open;
+                            clicked => { root.about-open = true; }
+                        }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+            }
+
+            // ---- the work area ----
+            if root.page == 0 && root.jobs.length > 0: StatusCard {
+                state: root.status-state;
+                headline: root.status-headline;
+                sub: root.status-sub;
+                can-run: root.status-can-run;
+                running: root.status-running;
+                inert: root.dialog-open;
+                run-all => { root.run-all(); }
+                cancel-all => { root.cancel-all(); }
+            }
+            if root.page == 0 && root.jobs.length > 0: JobList {
+                vertical-stretch: 1;
+                jobs: root.jobs;
+                inert: root.dialog-open;
+                open(i) => { root.open-job(i); }
+                run(i) => { root.run-job(i); }
+                cancel(i) => { root.cancel-job(i); }
+                pause(i) => { root.pause-job(i); }
+                run-anyway(i) => { root.run-anyway(i); }
+                menu(i, x, y) => {
+                    root.menu-job = i;
+                    root.menu-x = x - 220px;
+                    root.menu-y = y + 2px;
+                    job-menu.show();
+                }
+                add => { root.add-job(); }
+            }
+            if root.page == 0 && root.jobs.length == 0: EmptyState {
+                vertical-stretch: 1;
+                inert: root.dialog-open;
+                add => { root.add-job(); }
+            }
+            if root.page == 1: DetailPage {
+                vertical-stretch: 1;
+                job: root.detail;
+                tab: root.tab;
+                inert: root.dialog-open;
+                runs: root.runs;
+                run-index: root.run-index;
+                run: root.run;
+                files: root.files;
+                files-note: root.files-note;
+                query <=> root.query;
+                searching: root.searching;
+                hits-note: root.hits-note;
+                hits-problem: root.hits-problem;
+                hits: root.hits;
+                hit-index: root.hit-index;
+                hit-path: root.hit-path;
+                versions: root.versions;
+                back => { root.back(); }
+                run-now => { root.detail-run(); }
+                cancel => { root.detail-cancel(); }
+                open-backup => { root.open-backup(); }
+                tab-picked(i) => { root.tab-picked(i); }
+                run-picked(i) => { root.run-picked(i); }
+                query-edited(t) => { root.query-edited(t); }
+                hit-picked(i) => { root.hit-picked(i); }
+                restore(i) => { root.restore(i); }
+                save-as(i) => { root.save-as(i); }
+                reveal(i) => { root.reveal(i); }
+                save => { root.settings-save(); }
+                revert => { root.settings-revert(); }
+                remove => { root.remove-job(); }
+            }
+
+            // ---- the status line ----
+            Rectangle {
+                height: 26px;
+                background: Theme.bg;
+                Rectangle { y: 0; height: 1px; background: Theme.line; }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    Text { text: root.status-left; color: Theme.ink-2; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    Text { text: root.status-right; font-family: Type.mono; color: Theme.ink-3; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+
+    job-menu := Menu {
+        x: root.menu-x;
+        y: root.menu-y;
+        menu-width: 220px;
+        entries: [
+            { label: "Edit", icon: Icons.edit },
+            { label: "Open backup", icon: Icons.folder-open },
+            { label: "Old versions", icon: Icons.copy },
+            { label: "History", icon: AppIcons.clock },
+            { separator: true },
+            { label: "Remove backup…", icon: Icons.trash, danger: true },
+        ];
+        activated(i) => { root.job-menu(root.menu-job, i); }
+    }
+
+    app-menu := Menu {
+        x: root.width - self.width - 10px;
+        y: 48px;
+        menu-width: 240px;
+        entries: [
+            { label: "Start with Windows", icon: root.autostart-on ? Icons.check : "" },
+            { label: Theme.dark ? "Light theme" : "Dark theme", icon: Icons.theme },
+            { separator: true },
+            { label: "About VibeBackup", icon: Icons.info },
+        ];
+        activated(i) => {
+            if (i == 1) {
+                root.toggle-theme();
+            } else if (i == 3) {
+                root.about-open = true;
+            } else {
+                root.app-menu(i);
+            }
+        }
+    }
+
+    // Toasts, newest at the bottom, above the status line.
+    VerticalLayout {
+        x: root.width - self.width - 14px;
+        y: root.height - self.height - 40px;
+        width: 380px;
+        height: self.preferred-height;
+        spacing: 8px;
+        for t in root.toasts: Toast {
+            text: t.text;
+            kind: t.kind;
+            action: t.action;
+            inert: root.dialog-open;
+            action-clicked => { root.toast-action(t.id); }
+            dismissed => { root.toast-dismissed(t.id); }
+            copy => { root.copy-text(t.text) }
+        }
+    }
+
+    if root.job-dialog-open: JobDialog {
+        width: root.width;
+        height: root.height;
+        top: root.job-top;
+        opening => { root.close-popups(); }
+        save => { root.job-dialog-save(); }
+        cancelled => { root.job-dialog-cancel(); }
+    }
+
+    if root.about-open: AboutDialog {
+        width: root.width;
+        height: root.height;
+        top: root.about-top;
+        line: root.about-line;
+        rows: root.check-rows;
+        checking: root.checking;
+        checked: root.checked;
+        check => { root.check-install(); }
+        open-site => { root.open-site(); }
+        opening => { root.close-popups(); }
+        closed => { root.about-open = false; }
+    }
+
+    if root.confirm-open: ConfirmDialog {
+        width: root.width;
+        height: root.height;
+        title: root.confirm-title;
+        body: root.confirm-body;
+        ok-text: root.confirm-ok;
+        danger: root.confirm-danger;
+        opening => { root.close-popups(); }
+        accepted => { root.confirm-accepted(); }
+        cancelled => { root.confirm-cancelled(); }
+        copy(t) => { root.copy-text(t) }
+    }
+
+    TipLayer {}
+}

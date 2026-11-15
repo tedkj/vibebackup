@@ -1,0 +1,74 @@
+// The app's dialogs: the new backup (the job form, its dry run) and a plain confirm.
+
+import { Theme, Type, Icons, Button, ButtonKind, CopyButton, Dialog } from "@vibeware";
+import { Form } from "types.slint";
+import { JobForm } from "form.slint";
+
+export component JobDialog {
+    in property <bool> top: true;
+    callback save();
+    callback cancelled();
+    callback opening();
+
+    Dialog {
+        width: root.width;
+        height: root.height;
+        title: "New backup";
+        dialog-width: 620px;
+        top: root.top;
+        // Enter in a field is not Save: the form is long, and a half-filled one must not go.
+        enter-accepts: false;
+        opening => { root.opening(); }
+        cancelled => { root.cancelled(); }
+        JobForm { inert: !root.top; }
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                inert: !root.top;
+                text: Form.dry-busy ? "Checking…" : "Dry run";
+                icon: Icons.search;
+                kind: ButtonKind.ghost;
+                label: "Dry run";
+                tooltip: "Count what the first run will copy (nothing is written)";
+                enabled: !Form.dry-busy;
+                clicked => { Form.dry-run(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button { inert: !root.top; text: "Cancel"; kind: ButtonKind.ghost; clicked => { root.cancelled(); } }
+            Button { inert: !root.top; text: "Save"; kind: ButtonKind.primary; enabled: Form.can-save; label: "Save backup"; clicked => { root.save(); } }
+        }
+    }
+}
+
+// A question with one way forward and one back. Enter only presses the focused button: a stray
+// Enter never removes anything.
+export component ConfirmDialog {
+    in property <string> title;
+    in property <string> body;
+    in property <string> ok-text: "OK";
+    in property <bool> danger;
+    in property <bool> top: true;
+    callback accepted();
+    callback cancelled();
+    callback opening();
+    callback copy(string) -> bool;
+
+    Dialog {
+        width: root.width;
+        height: root.height;
+        title: root.title;
+        dialog-width: 440px;
+        top: root.top;
+        enter-accepts: false;
+        opening => { root.opening(); }
+        cancelled => { root.cancelled(); }
+        Text { text: root.body; wrap: word-wrap; font-size: Type.body; color: Theme.ink-2; }
+        HorizontalLayout {
+            spacing: 8px;
+            CopyButton { inert: !root.top; caption: "Copy"; copy => { root.copy(root.title + "\n\n" + root.body) } }
+            Rectangle { horizontal-stretch: 1; }
+            Button { inert: !root.top; text: "Cancel"; kind: ButtonKind.ghost; clicked => { root.cancelled(); } }
+            Button { inert: !root.top; text: root.ok-text; kind: root.danger ? ButtonKind.danger : ButtonKind.primary; clicked => { root.accepted(); } }
+        }
+    }
+}

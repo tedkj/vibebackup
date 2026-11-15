@@ -1,0 +1,96 @@
+// VibeBackup's own icons (VibeWare's 16 grid, 1-unit strokes, 0/45/90 degrees), the state
+// glyph of the status card (VibeWare's Glyph, carrying a backup's state instead of a link's),
+// and the strip of recent runs.
+
+import { Theme, Icons, Icon, Chamfer } from "@vibeware";
+
+export global AppIcons {
+    // Run now: a 45-degree play mark.
+    out property <string> play: "M 5.5 3.5 L 10.5 8.5 L 5.5 13.5 Z";
+    out property <string> back: "M 14 8.5 L 3 8.5 M 7 4.5 L 3 8.5 L 7 12.5";
+    // Refresh, mirrored: turning back.
+    out property <string> restore: "M 6.5 3.5 L 10.5 3.5 L 13.5 6.5 L 13.5 10.5 L 10.5 13.5 L 6.5 13.5 L 3.5 10.5 L 3.5 6.5 M 5.5 8.5 L 3.5 6.5 L 1.5 8.5";
+    // An octagonal clock: history, old versions.
+    out property <string> clock: "M 5.5 2.5 L 11.5 2.5 L 14.5 5.5 L 14.5 11.5 L 11.5 14.5 L 5.5 14.5 L 2.5 11.5 L 2.5 5.5 Z M 8.5 5 L 8.5 8.5 L 11 11";
+    // Back up: an arrow into the drive.
+    out property <string> backup: "M 8.5 1 L 8.5 8 M 5 4.5 L 8.5 8 L 12 4.5 M 1.5 10.5 L 15.5 10.5 L 15.5 14.5 L 1.5 14.5 Z M 12 12.5 L 14 12.5";
+    out property <string> dot: "M 7.5 7.5 L 9.5 7.5 L 9.5 9.5 L 7.5 9.5 Z";
+    out property <string> arrow-right: "M 3 8.5 L 14 8.5 M 10 4.5 L 14 8.5 L 10 12.5";
+}
+
+export global States {
+    // The colour that carries a state, and its symbol.
+    public pure function colour(s: int) -> color {
+        s == 1 ? Theme.ok : s == 2 ? Theme.accent : s == 3 ? Theme.warn : s == 4 ? Theme.danger : Theme.ink-3
+    }
+    public pure function icon(s: int) -> string {
+        s == 1 ? Icons.check : s == 2 ? AppIcons.backup : s == 3 || s == 4 ? Icons.alert : s == 5 ? Icons.pause : AppIcons.backup
+    }
+    public pure function word(s: int) -> string {
+        s == 1 ? "All good" : s == 2 ? "Backing up" : s == 3 ? "Needs a look" : s == 4 ? "Problem" : s == 5 ? "Paused" : "Not backed up yet"
+    }
+}
+
+// The cut tile carrying the overall state; while a backup runs, a signal dot walks its outline.
+export component StateGlyph {
+    in property <int> state;
+    in property <length> size: 56px;
+    width: root.size;
+    height: root.size;
+    accessible-role: image;
+    accessible-label: States.word(root.state);
+
+    property <color> c: States.colour(root.state);
+    property <length> cut: Math.round(root.size / 4px) * 1px;
+
+    Chamfer {
+        width: 100%;
+        height: 100%;
+        cut: root.cut;
+        fill: root.c.with-alpha(0.08);
+        stroke: root.c;
+    }
+    Icon {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        size: root.size >= 48px ? 32px : 16px;
+        path: States.icon(root.state);
+        tint: root.c;
+    }
+    if root.state == 2: Rectangle {
+        // The perimeter of the cut tile (0.5 px inset), walked clockwise from the top-left.
+        property <float> s: root.size / 1px - 1;
+        property <float> k: root.cut / 1px;
+        property <float> la: self.s - self.k;
+        property <float> lb: self.k * 1.4142;
+        property <float> per: self.la + self.lb + (self.s - self.k) + self.s + self.s;
+        property <float> d: Math.mod(animation-tick() / 1ms, 1800) / 1800 * self.per;
+        property <float> px: self.d < self.la ? self.d
+            : self.d < self.la + self.lb ? self.la + (self.d - self.la) / 1.4142
+            : self.d < self.la + self.lb + self.s - self.k ? self.s
+            : self.d < self.la + self.lb + 2 * self.s - self.k ? self.s - (self.d - self.la - self.lb - (self.s - self.k))
+            : 0;
+        property <float> py: self.d < self.la ? 0
+            : self.d < self.la + self.lb ? (self.d - self.la) / 1.4142
+            : self.d < self.la + self.lb + self.s - self.k ? self.k + (self.d - self.la - self.lb)
+            : self.d < self.la + self.lb + 2 * self.s - self.k ? self.s
+            : self.s - (self.d - self.la - self.lb - 2 * self.s + self.k);
+        x: (self.px + 0.5) * 1px - 2px;
+        y: (self.py + 0.5) * 1px - 2px;
+        width: 4px;
+        height: 4px;
+        background: root.c;
+    }
+}
+
+// The last runs as small ticks, newest on the right. One accessible node: its description.
+export component Ticks inherits HorizontalLayout {
+    in property <[int]> ticks;
+    alignment: end;
+    spacing: 2px;
+    for t in root.ticks: Rectangle {
+        width: 3px;
+        height: 12px;
+        background: t == 0 ? Theme.line : States.colour(t);
+    }
+}

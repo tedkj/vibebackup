@@ -47,6 +47,124 @@ Nothing, unless you press About's "Check this install": then it fetches the sign
 from getvibeware.com to check that your copy is complete and matches the published release. No
 updates are fetched, nothing is sent about you or your files.
 
+## From a script or an AI agent
+
+`VibeBackup-cli.exe`, installed beside `VibeBackup.exe` (by default in
+`%LOCALAPPDATA%\Programs\VibeBackup`), is VibeBackup for scripts and AI agents: a console program
+that answers with one JSON document on stdout (exit code 0 done, 1 not done, 2 wrong command
+line), so `$x = & VibeBackup-cli.exe jobs` in PowerShell waits for it and captures the answer.
+`VibeBackup-cli.exe help` describes every command, option, field and error code, so an agent that
+has never seen VibeBackup can use it from that alone. Every answer says whether the command line
+ran `elevated` (it never elevates itself, and needs no admin rights for anything). `--out
+<file.json>` also writes the document to a file, on every outcome but a wrong command line; it is
+refused before any work when its name does not end in `.json`, when its folder does not exist,
+when it would land in VibeBackup's own data folders, elevated also in Windows, Program Files or a
+Startup folder, or when a file is already there (unless `--overwrite`). A refusal carries a word
+in `error.state`, never advice.
+
+It only reads, for now. It never runs a backup, restores a file, pauses, resumes or edits a job,
+and never answers a safety stop: Back up now, Run anyway and restoring stay in the window and the
+tray. It never opens, takes or even looks at a job's run lock or the app's lock, and holds no
+folder open longer than one listing, so the tray's schedule never waits for it. Whether a run is
+going only VibeBackup itself can tell (`running` is null); a run that left a file list without a
+record shows as `last_run: unfinished`.
+
+| Command | What it does |
+|---|---|
+| `help` | Every command, option, default, example and result field |
+| `version` | The app, its version, the contract version (2) and `elevated` |
+| `jobs [--limit 100]` | The saved jobs and how each one stands: folders, mode, schedule, versions kept, paused, next run, the last run's result in code words (or that it did not finish); opens no source or destination; counts only in `summary` |
+| `plan <job> [--limit 200] [--max 110s]` | A dry run: what a run would copy, replace, set aside and rename now, with counts, sizes, the safety limit's verdict and the free space measured on the backup's drive; changes nothing |
+| `history <job> [--run <id>] [--limit 50]` | Past runs, newest first; with `--run`, that run's file list (failures first) |
+| `versions <job> [--find <text>] [--limit 200] [--max 110s]` | The old versions in the backup, newest first; `--find` is plain text matched in the file name, letter case ignored |
+
+A job is named by its name or its id, as the window lists it: no command takes a folder. Its
+folders come from what you saved in the window, so a backup on a network share is read there
+because you saved it (Windows finds that server by its name, so a one-label name may go out by
+LLMNR or mDNS to the whole local network, or as a NetBIOS query); a share on this PC itself
+(`\\localhost`, `\\127.0.0.1`) is never opened. A backup folder counts only when it carries this
+job's marker: an empty, missing, unmarked or other job's folder is refused (`empty`,
+`no_destination`, `no_marker`, `not_this_job`) and never read as this job's, so a wrong disk on the
+same drive letter is caught. A link (symbolic link or junction) is never followed: inside a folder
+it is left out as a run leaves it out, and a saved folder reached through one is refused
+(`link_in_path`). A file kept only in the cloud is never opened, and nothing is downloaded. `plan`
+and `versions` stop at `--max` (110 s by default; then `partial`, with what they had; a plan cut
+short gives no safety verdict), and folders more than 256 levels deep are counted, not walked
+(`partial`, `depth_cap`). File names
+from your folders appear only as values in `plan`, `history --run` and `versions` lists, exactly as
+on disk; `summary` never names a file, and run results and failures are code words, never the
+window's sentences.
+
+A real run against a test job (its paths shortened), trimmed where it says `...`:
+
+```text
+> VibeBackup-cli.exe plan Projects --limit 2
+{
+  "app": "vibebackup",
+  "version": "0.1.0-preview",
+  "contract": 2,
+  "elevated": false,
+  "command": "plan",
+  "ok": true,
+  "result": {
+    "summary": "Projects: a run now would copy 3 files (14 B: 2 new, 1 changed) and move 1 file the source no longer has to old versions. The safety limit would not stop it. 186 GB free on the backup's drive. 1 thing could not be compared or backed up.",
+    "job": {
+      "id": "aaaaaaaaaaaa",
+      "name": "Projects"
+    },
+    "job_state": "failed",
+    "paused": false,
+    ...
+    "complete": true,
+    "up_to_date": false,
+    "counts": {
+      "new_files": 2,
+      "changed_files": 1,
+      "bytes_to_copy": 14,
+      "removed_files": 1,
+      ...
+    },
+    "safety": {
+      "max_files": 500,
+      "max_percent": 25,
+      "would_hold": false,
+      ...
+    },
+    "items": [
+      {
+        "op": "remove",
+        "path": "gone.txt",
+        "folder": false,
+        "files": 1,
+        "bytes": 19,
+        "in_the_way": false
+      },
+      {
+        "op": "copy",
+        "change": "changed",
+        "path": "a.txt",
+        "bytes": 4
+      }
+    ],
+    "items_total": 5,
+    "more": true,
+    "problems": [
+      {
+        "path": "bad�.txt",
+        "why": "not_unicode",
+        "cause": null,
+        "lossy": true
+      }
+    ],
+    ...
+  }
+}
+```
+
+It never opens a window or a dialog, never asks for administrator rights, never changes the
+window's settings, jobs or files, never starts a program and never checks for updates.
+`VibeBackup.exe` itself is unchanged.
+
 ## Download
 
 Get the installer from [Releases](https://github.com/tedkj/vibebackup/releases) or from

@@ -497,7 +497,9 @@ fn on_record(kept: &std::collections::HashSet<String>, rel: &str) -> bool {
 /// Take out of `p` every step that would remove, replace or rename something on the record (or
 /// in a folder on it), with its counts. A removal is left out (returned, for the file list); a
 /// copy that would replace one becomes a problem: that file is not backed up, and says why.
-fn spare(p: &mut Plan, kept: &[String]) -> Vec<String> {
+/// Public for the command line's dry run (src/cli.rs), which lists both trees without following
+/// a link and reads `kept.txt` through its own guard, then spares as `dry_run` does.
+pub fn spare(p: &mut Plan, kept: &[String]) -> Vec<String> {
     if kept.is_empty() {
         return Vec::new();
     }

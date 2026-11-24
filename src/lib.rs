@@ -6,6 +6,9 @@
 
 pub mod autostart;
 pub mod check;
+pub mod cli;
+pub mod cli_core;
+pub mod cli_guard;
 pub mod controller;
 pub mod copy;
 pub mod dialogs;

@@ -17,6 +17,14 @@ doctest = false
 name = "vibebackup"
 path = "src/main.rs"
 
+# VibeBackup-cli.exe, the command line for scripts and AI agents: a console program beside the
+# window's exe that reads the saved jobs, their history and old versions and works out what a run
+# would do, and never runs a backup or restores a file (src/cli.rs). tests/pe.rs checks it is the
+# one other bin.
+[[bin]]
+name = "vibebackup-cli"
+path = "src/bin/vibebackup-cli.rs"
+
 [features]
 # Startup hooks for measurements and live checks (VIBEBACKUP_DEV_*). Never in a shipped build.
 dev-hooks = []
@@ -64,6 +72,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_RestartManager",
     "Win32_Graphics_Dwm",
+    # The command line's shared files (src/cli_core.rs, cli_guard.rs): Windows' table of this
+    # logon session's connections (NetUseEnum, local, no packet), and files made, renamed and
+    # opened inside a folder held open (NtCreateFile, NtSetInformationFile).
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_System_IO",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
 ] }
 
 [build-dependencies]

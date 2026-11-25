@@ -119,6 +119,12 @@ pub trait StepOps: Send + Sync {
     fn append(&self, rec: &Record) -> std::io::Result<()>;
     /// The run's file list, made new (`history::ListWriter::on`); None: none is written.
     fn list_file(&self, run_id: &str) -> Option<std::fs::File>;
+    /// This is the run that claims the destination (the caller wrote the marker, or took over an
+    /// older build's, by handle before the run): an older build's untokenized `x.vbtmp` is a
+    /// leftover in it, as in the tray's claiming run (`Options::legacy_temps`).
+    fn adopts(&self) -> bool {
+        false
+    }
 }
 
 /// Shared between the run and the app: cancel, and the live numbers.
@@ -378,7 +384,8 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
     ctl.set(|l| l.phase = Phase::Comparing);
     let ex = Exclusions::new(&job.exclusions);
     let token = plan::temp_token(&job.id);
-    let opt = Options { mode: job.mode, exclusions: &ex, hour_tolerance: job.hour_tolerance, token: &token, legacy_temps: claim || older.is_some(), list_theirs: adopting };
+    let adopts = claim || older.is_some() || ctl.ops.as_ref().is_some_and(|o| o.adopts());
+    let opt = Options { mode: job.mode, exclusions: &ex, hour_tolerance: job.hour_tolerance, token: &token, legacy_temps: adopts, list_theirs: adopting };
     let mut p = {
         let src = Counting { inner: FsLister::new(&job.source), ctl, side: Side::Source };
         let dst = Counting { inner: FsLister::new(&job.dest), ctl, side: Side::Backup };
@@ -552,8 +559,9 @@ fn write_kept(dest: &Path, rels: &[String]) -> std::io::Result<()> {
 
 /// On an adopting run (`Options::list_theirs`), what was there: everything `p` would remove,
 /// replace or rename in the backup, and everything else in it that is not a file matching the
-/// source's (`Plan::theirs`).
-fn was_there(p: &Plan) -> Vec<String> {
+/// source's (`Plan::theirs`). Public for the command line's plan of a first run that takes a folder
+/// over (src/cli.rs), which writes the same kept.txt by handle.
+pub fn was_there(p: &Plan) -> Vec<String> {
     p.ops
         .iter()
         .filter_map(|o| match o {

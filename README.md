@@ -70,26 +70,27 @@ saves a ready dry run under a `plan_id` (30 days); `run <plan id>` takes the job
 before it acts. A plan is run once. Every file a run replaces or removes in the backup goes to
 the backup's old versions first, exactly as the tray's runs do, and the tray carries on from a
 command line's run (and the reverse): the same history line, file list, old versions and
-kept.txt. No undo: the old versions are the record, and `restore` saves a copy of one into a
-folder you name. It never changes a job, pauses or resumes one, and never answers a person's
-question: Run anyway after a safety stop, Use this folder anyway, the first run into a new or
-emptied folder, a run of a paused job, putting an old version back into the backup or into the
-source, and backing up a folder on a network share stay in the window and the tray
-(`needs_window`, `paused`). Whether the tray is running a job only VibeBackup itself can tell
-(`running` is null); a run that left a file list without a record shows as `last_run:
-unfinished`.
+kept.txt. No undo: the old versions are the record, and `restore` puts one back. What you saved in
+the window decides, as in the tray: a job on a mapped drive or a network share is backed up there;
+the first run into a new, empty or older VibeBackup's folder, or into one you said Use this folder
+anyway to, claims it as the tray's first run does (`first_run` in the plan); a paused job runs once
+by a plan, as the window's play button runs it; the job's own safety limit holds a run as the tray's
+does (a limit switched off is off), and `plan --run-anyway` is the window's Run anyway, bound to
+exactly the numbers that plan saw. It never adds, changes, pauses, resumes or removes a job: that
+stays in the window. Whether the tray is running a job only VibeBackup itself can tell (`running`
+is null); a run that left a file list without a record shows as `last_run: unfinished`.
 
 | Command | What it does |
 |---|---|
 | `help` | Every command, option, default, example and result field |
 | `version` | The app, its version, the contract version (2) and `elevated` |
 | `jobs [--limit 100]` | The saved jobs and how each one stands: folders, mode, schedule, versions kept, paused, next run, the last run's result in code words (or that it did not finish); opens no source or destination; counts only in `summary` |
-| `plan <job> [--limit 200] [--max 110s]` | A dry run: what a run would copy, replace, set aside and rename now, with counts, sizes, the safety limit's verdict and the free space measured on the backup's drive; changes nothing; a ready one gets a `plan_id`, else `not_ready` says why |
+| `plan <job> [--limit 200] [--max 110s] [--entries 2000000] [--run-anyway]` | A dry run: what a run would copy, replace, set aside and rename now (a first run too), with counts, sizes, the safety limit's verdict and the free space measured on the backup's drive; changes nothing; a ready one gets a `plan_id`, else `not_ready` says why; `--max` up to 24 h, `--entries` up to 50 million |
 | `run <plan id> [--max 110s] [--limit 200]` | Back up once by a ready plan, with the tray's own run (up to 10 minutes; longer with `start run`) |
 | `start run <plan id> [--max 24h]`, `status <run id>`, `stop <run id>`, `runs` | The same run in the background, its progress, the tray's Cancel for it, the runs of the last 30 days |
 | `history <job> [--run <id>] [--limit 50]` | Past runs, newest first, and the command line's own runs and restores (a killed one settled by what is on the disk); with `--run`, that run's file list (failures first) |
 | `versions <job> [--find <text>] [--limit 200] [--max 110s]` | The old versions in the backup, newest first; `--find` is plain text matched in the file name, letter case ignored |
-| `restore <job> <path> --run <id> --to <folder> [--max 110s]` | A copy of one old version (its path and run exactly as `versions` lists them) saved new into a folder on this PC, under its own name, checked byte for byte; never over a file there, never into a job's source or backup |
+| `restore <job> <path> --run <id> (--into-backup \| --to <folder> [--as <name>] [--replace]) [--max 110s]` | One old version (its path and run exactly as `versions` lists them) put back, checked byte for byte: into the backup (the file there set aside as an old version first, as the window's Restore), into the source (the file there renamed `name (before restore).ext` first, as the window does) or into any folder on this PC, a mapped drive or a saved job's share (a file of that name refused unless `--replace`, which renames it aside the same way); never into a backup folder by `--to` |
 
 Every file operation of a command line's run goes by handle, never by path: the tray's own run is
 handed the command line's operations, which open each folder step by step as itself from the
@@ -100,11 +101,13 @@ run's own temporary name inside the held backup folder (with its other data stre
 download's mark, and its extended attributes, as the tray's copy keeps them) and rename it into
 place, move every replaced or removed file into the old versions folder by folder (and find it
 there before the step counts), and write the history line and file list through the job's own data
-folder. The command line never empties a backup: whatever the job's safety limit says, a source
-with no file while the backup would lose files, a run that would move every file of the backup to
-old versions, and (with the job's limit off) a run that would remove more than half of the
-backup's files, are left to the window (`safety_stop`; `safety.command_line_stop` says which).
-kept.txt lines that are not paths inside the backup refuse the plan (`kept_list_bad`). Old
+folder. On a mapped drive or a saved job's share the same operations go to that server; where it
+gives no file ids, a file is proved the plan's by its size and time, and a folder by where Windows
+says it is. A first run claims its folder the same way, after the new plan matched the saved one
+and before anything else: missing folders made one by one as themselves, the marker written, and
+for a folder you said Use this folder anyway to, what was in it recorded first in kept.txt (never
+removed, replaced or renamed) and another job's old versions set aside whole. kept.txt lines that
+are not paths inside the backup refuse the plan (`kept_list_bad`). Old
 versions and old file lists are pruned by the tray's next run, and a file Windows keeps encrypted
 is copied only by the tray (so it stays encrypted): `plan` lists such files as
 `not_for_command_line`, never as a failure.
@@ -117,22 +120,25 @@ about every half second during a long copy (else the run stops: `partial`, `side
 link inside a folder is never listed, read or written through; one put in a folder's place during
 the run leaves that folder's steps as `changed`. A killed run needs no repair: the next plan
 compares afresh, and an unfinished copy of the job's own goes to old versions, never deleted.
-`restore` writes a pending record first, then a temporary `~vb<12 hex>.tmp` made new inside the
-`--to` folder (held open), checked, then renamed to its name without replacing anything; a killed
-restore can leave that temporary file (history names it).
+`restore` writes a pending record first, then a temporary file made new inside the folder (held
+open), checked, then the file in its place renamed aside (or set aside into old versions) and the
+copy renamed to its name without replacing anything; a killed restore can leave that temporary
+file (history names it).
 
 A job is named by its name or its id, as the window lists it: no command takes a job's folder
-(the one folder an argument names is `restore`'s `--to`, on this PC's own disks). Its folders come
-from what you saved in the window, so a backup on a network share is read there by `plan` and
-`versions` because you saved it (`run` and `restore` open no share this round) (Windows finds that server by its name, so a one-label name may go out by
-LLMNR or mDNS to the whole local network, or as a NetBIOS query); a share on this PC itself
-(`\\localhost`, `\\127.0.0.1`) is never opened. A backup folder counts only when it carries this
-job's marker: an empty, missing, unmarked or other job's folder is refused (`empty`,
-`no_destination`, `no_marker`, `not_this_job`) and never read as this job's, so a wrong disk on the
-same drive letter is caught. A link (symbolic link or junction) is never followed: inside a folder
+(the one folder an argument names is `restore`'s `--to`). Its folders come from what you saved in
+the window, so a backup on a network share is read, backed up into and restored from there because
+you saved it, as the tray does on every scheduled run (Windows finds that server by its name, so a
+one-label name may go out by LLMNR or mDNS to the whole local network, or as a NetBIOS query); a
+server named only in a plan file, a record, kept.txt or a marker is never contacted, and a share
+on this PC itself (`\\localhost`, `\\127.0.0.1`) is never opened. A backup folder counts when it
+carries this job's marker, or when the tray's first run would claim it; another job's folder, or
+one with files and no marker, is refused (`not_this_job`, `no_marker`) unless you said Use this
+folder anyway in the window, so a wrong disk on the same drive letter is caught. A link (symbolic
+link or junction) is never followed: inside a folder
 it is left out as a run leaves it out, and a saved folder reached through one is refused
 (`link_in_path`). A file kept only in the cloud is never opened, and nothing is downloaded. `plan`
-and `versions` stop at `--max` (110 s by default; then `partial`, with what they had; a plan cut
+and `versions` stop at `--max` (110 s by default, up to 24 h; then `partial`, with what they had; a plan cut
 short gives no safety verdict), and folders more than 256 levels deep are counted, not walked
 (`partial`, `depth_cap`). File names
 from your folders appear only as values in `plan`, `history --run` and `versions` lists, exactly as
@@ -249,9 +255,12 @@ And the run of a ready plan (its paths shortened), trimmed where it says `...`:
 
 It never opens a window or a dialog, never asks for administrator rights, never changes the
 window's settings, jobs or state, never takes the app's own lock (only a job's run lock, for its
-own run), never starts a program other than its own background copy (`start run`) and never
-checks for updates. `VibeBackup.exe` itself is unchanged; the engine gained two hooks only the
-command line sets (a step check and a listing of its own).
+own run or a restore into the backup), never starts a program other than its own background copy
+(`start run`) and never checks for updates. Not yet from the command line: adding, changing,
+pausing or removing a job (the tray keeps its jobs in memory and saves them itself), copying a file
+Windows keeps encrypted (the tray's run copies it), and `start plan` / `start restore` (`--max`
+goes up to 24 hours in the foreground). `VibeBackup.exe` itself is unchanged; the engine gained
+hooks only the command line sets (a step check, a listing and the file operations of its own).
 
 ## Download
 

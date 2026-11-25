@@ -15,12 +15,16 @@
 //! engine is then handed two hooks the tray never sets (`Control::list_with`: it lists both trees
 //! through the companion's own link-refusing `Tree`; `Control::check_step`: right before each step,
 //! both folders are proved to be the held ones and the step must be one of the saved plan's, on
-//! the very entries the plan saw, else that step is left as `changed`). A destination counts only
-//! with this job's marker (F20: the first run into a folder, an older build's marker, "Use this
-//! folder anyway", the safety limit's yes, a paused job and a folder on a network share stay with
-//! the person, in the window). `restore` writes a copy of one kept old version, picked from the
-//! store's own listing, into a folder the caller names (never over anything, never into a job's
-//! folders). What it holds and writes, and in which order, is said at `run` and `restore` below.
+//! the very entries the plan saw, else that step is left as `changed`). A destination counts with
+//! this job's marker (F20); the person's saved job decides the rest as in the tray (the owner's
+//! direction, 2026-11-25): the tray's first run into a new, empty, older-marked or "Use this folder
+//! anyway" folder is claimed by handle (`prepare_destination`), a paused job runs once by a plan
+//! (the play button), the job's own safety limit holds as the engine judges it (Run anyway is
+//! `plan --run-anyway`, bound to the plan's numbers), and a mapped drive or the share a saved job
+//! names goes the same by-handle route (`hold_end`, `open_folder_as`). `restore` puts one kept old
+//! version, picked from the store's own listing, back: into the backup (the window's Restore,
+//! through the run's own operations), into the source (the file there renamed aside) or a folder
+//! the caller names. What it holds and writes, and in which order, is said at `run` and `restore`.
 //! What it reads:
 //! - `jobs`: the jobs the person saved in the window (`jobs.json`), each one's `state.json` and its
 //!   history (`runs.jsonl`), read only, capped, parsed here: the window's loaders set a damaged file
@@ -103,6 +107,8 @@ const MARKER_CAP: u64 = 16 * 1024;
 const KEPT_CAP: u64 = 64 << 20;
 /// Folder entries listed in one command, both trees together: past it the answer is `partial`.
 pub const ENTRY_CAP: u64 = 2_000_000;
+/// `plan --entries` at most: still a bound (memory, a looping tree), far above any real backup.
+const ENTRY_CAP_MAX: u64 = 50_000_000;
 /// Folder levels walked below a saved folder: deeper ones are not compared (`partial`).
 const DEPTH_CAP: usize = 256;
 /// `--max`'s default (F25: every job has an end): under the two minutes a caller often waits.
@@ -181,9 +187,11 @@ const CAUSE_VALUES: &[&str] = &[
 const STEP_VALUES: &[&str] = &["rename", "make_folder", "look_backup", "look_source", "set_aside", "set_aside_temp", "set_time", "set_aside_old", "put_in_place", "copy"];
 const LINE_VALUES: &[&str] = &["new", "changed", "removed", "renamed", "failed", "skipped"];
 const NOTE_VALUES: &[&str] = &["folder", "old_leftover", "link_or_online_only", "kept", "changed_since_compare", "back_in_source", "changed_since_plan", "other"];
-const NOT_READY_VALUES: &[&str] = &["nothing_to_do", "cut_short", "safety_stop", "paused", "use_anyway_pending", "older_marker", "share", "no_space", "unreadable_row"];
+const NOT_READY_VALUES: &[&str] = &["nothing_to_do", "cut_short", "safety_stop", "no_space", "unreadable_row"];
+const FIRST_RUN_VALUES: &[&str] = &["missing", "empty", "older_marker", "take_over"];
 const ROW_RESULT_VALUES: &[&str] = &["done", "changed", "failed", "left", "gone", "not_reached"];
-const MARK_VALUES: &[&str] = &["claimed", "started", "done", "refused", "interrupted"];
+const MARK_VALUES: &[&str] = &["claimed", "claiming", "started", "done", "refused", "interrupted", "claim_unfinished"];
+const CLAIM_STEP_VALUES: &[&str] = &["made_folder", "made_store", "kept_list", "others_set_aside", "marker"];
 const BEGAN_VALUES: &[&str] = &["yes", "no", "unknown"];
 const STOPPED_VALUES: &[&str] = &["time_limit", "stopped", "side_changed"];
 const PHASE_VALUES: &[&str] = &["starting", "planning", "comparing", "copying", "removing", "tidying", "ended"];
@@ -200,9 +208,23 @@ const JOB: Arg = Arg {
 
 const MAX: Opt = Opt::value(
     "--max",
-    Type::Duration { min_ms: 1000, max_ms: 600_000 },
+    Type::Duration { min_ms: 1000, max_ms: core::DAY_MS },
     Def::Text("110s"),
-    "The longest the walk may take, 1s to 10m: when it is not done by then it stops and answers partial (state time_limit) with what it had.",
+    "The longest the walk may take, 1s to 24h (the window's dry run has no limit; give a --max shorter than the time you wait for the answer): when it is not done by then it stops and answers partial (state time_limit) with what it had.",
+);
+
+/// `plan`'s entry cap (the most a plan lists, both trees together; run lists with the same).
+const ENTRIES: Opt = Opt::value(
+    "--entries",
+    Type::Number { min: 1000, max: ENTRY_CAP_MAX },
+    Def::Num(ENTRY_CAP),
+    "The most folder entries listed, both folders together, 1000 to 50000000 (a bound on memory, about 300 bytes an entry): past it the plan answers partial (state entry_cap) and is not ready. run lists with the plan's own cap.",
+);
+
+/// `plan --run-anyway`: the window's Run anyway, given with the plan.
+const RUN_ANYWAY: Opt = Opt::flag(
+    "--run-anyway",
+    "When the job's safety limit would hold the run, the plan is ready anyway, as the window's Run anyway after a safety stop: bound to exactly the removals and replacements this plan counts (safety.allowed), so run goes past the limit that far and no further (more is held again). Without it such a plan is not ready (safety_stop).",
 );
 
 const PLAN_ID_ARG: Arg = Arg {
@@ -225,12 +247,12 @@ const JOBS: Cmd = Cmd {
 
 const PLAN: Cmd = Cmd {
     name: "plan",
-    purpose: "A dry run: what a backup run of the job would copy, replace, set aside as old versions and rename right now, with counts, sizes, the safety limit's verdict and the free space measured on the destination. Changes nothing in either folder. Only on a destination that carries this job's marker; links are never followed and files kept only in the cloud are never opened. A ready plan is saved under plan_id for run.",
+    purpose: "A dry run: what a backup run of the job would copy, replace, set aside as old versions and rename right now, with counts, sizes, the safety limit's verdict and the free space measured on the destination. Changes nothing in either folder. A destination carrying this job's marker is planned as the tray's next run; one the tray's first run would claim (not there yet, empty, an older VibeBackup's marker of this job, or a folder the person said Use this folder anyway to) is planned as that first run (first_run). Links are never followed and files kept only in the cloud are never opened. A paused job is planned and run as the window's play button runs it once. A ready plan is saved under plan_id for run.",
     args: &[JOB],
-    options: &[core::limit(1, 1000, 200, "How many planned steps are listed: removals and replacements first, then renames, then new files and folders."), MAX],
-    examples: &["plan Projects", "plan Projects --limit 20", "plan 3fa2c9e01b7d --max 30s --out plan.json"],
-    result: "summary (counts and sizes and the job's own name, cleaned and capped: never a file or folder name), plan_id (the id run takes; null when the plan is not ready: nothing is saved then), expires (when run stops taking it, 30 days on; null with no plan_id), ready (true when run would carry it out), not_ready [ not_ready_values: nothing_to_do, cut_short (the walk was cut: a plan of part of the folders is never run), safety_stop (the safety limit would stop the run: its yes, Run anyway, is in the window; and whatever the job's limit says, a source with no file while the backup would lose files, a run that would move every file of the backup to old versions, and with the job's limit off a run that would remove more than half of the backup's files: the command line never empties a backup, the window can), paused (the person paused the job: a run waits for them), use_anyway_pending (the first run into a folder the person took over belongs to the window), older_marker (the destination's marker was written by an older VibeBackup: the run that takes it over belongs to the window), share (the source or the backup is on a network share or a mapped drive: run backs up folders on this PC's own disks only this round), no_space (fewer free bytes on the backup's drive than the plan copies), unreadable_row (an entry a step touches could not be looked at) ]. Refused (state kept_list_bad) when the backup's kept.txt holds a line that is not one relative path of plain names inside the backup (a drive, a share, a stream, ..): it is data in the backup, never followed outside it, job { id, name }, job_state (as jobs gives it), paused (a paused job is planned too: a pause only stops the schedule), running (null) and running_state (not_told): a plan made while a run is going may see folders mid-change, source { path, on_share }, destination { path, on_share, volume_serial (measured now: run refuses another volume), free_bytes (measured now, for this account), marker { created, adopted } }, complete (false: cut short, see the error), up_to_date (nothing to do), counts { new_files, changed_files, bytes_to_copy, removed_files (set aside as old versions: removed from the backup), removed_folders, new_folders, renamed, temps_set_aside (a run's unfinished copies, set aside), leftovers (an older VibeBackup's unfinished copies), source_files, source_bytes, backup_files, skipped (links and files kept only in the cloud, left out as the window leaves them out), not_for_command_line (files Windows keeps encrypted (EFS): left for VibeBackup's own run to copy, so they stay encrypted in the backup; never a failure, and they do not keep a plan from being ready), problems, not_compared_folders (cut by --max, the entry cap or the depth cap), too_deep_folders (deeper than 256 levels: not compared) }, safety { max_files, max_percent, would_hold (the run would stop before changing anything; Run anyway is in the window; null when the plan was cut short: what was not compared could change it), would_remove, would_replace, run_anyway_pending, run_anyway_covers (the Run anyway already given covers this run; null when cut short), command_line_stop (the command line's own stop beside the job's limit: true when it holds, null when cut short), command_line_reason (emptied, every_file or more_than_half; null) }, space { free_bytes, bytes_to_copy, fits }, items [ { op, change, path, from, bytes, folder, files, in_the_way } ] (op_values; paths from the job's folder, the person's own file names, exactly), items_total, more, problems [ { path, why, cause, lossy } ] (why_values, cause_values; at most 200), problems_total, skipped [ path ] (at most 200), skipped_total, not_for_command_line [ path ] (at most 200), not_for_command_line_total, elapsed_ms. Refused (state) when the job's saved folders cannot be used (their state; a saved path the window would not open as written: not_a_path), the two folders overlap where they really are (overlap), the destination is not this job's (not_this_job, no_marker, empty, no_destination) or a folder on the way is a link (link_in_path); error changed when a saved folder is replaced by another while it is compared (no rows). Past --max or 2 000 000 entries: error partial (time_limit or entry_cap); folders deeper than 256 levels: error partial (depth_cap, their count in detail; each listed in problems); the result kept, never ready.",
-    values: &[("op", OP_VALUES), ("change", CHANGE_VALUES), ("why", WHY_VALUES), ("cause", CAUSE_VALUES), ("job_state", STATE_VALUES), ("not_ready", NOT_READY_VALUES)],
+    options: &[core::limit(1, 1000, 200, "How many planned steps are listed: removals and replacements first, then renames, then new files and folders."), MAX, ENTRIES, RUN_ANYWAY],
+    examples: &["plan Projects", "plan Projects --limit 20", "plan 3fa2c9e01b7d --max 30s --out plan.json", "plan Photos --run-anyway", "plan Archive --entries 10000000 --max 2h"],
+    result: "summary (counts and sizes and the job's own name, cleaned and capped: never a file or folder name), plan_id (the id run takes; null when the plan is not ready: nothing is saved then), expires (when run stops taking it, 30 days on; null with no plan_id), ready (true when run would carry it out), not_ready [ not_ready_values: nothing_to_do, cut_short (the walk was cut: a plan of part of the folders is never run), safety_stop (the job's own safety limit would hold the run, as the tray judges it: a run that would remove or replace more than the limit allows, or empty the backup because the source is suddenly empty; --run-anyway answers it; a job whose limit is off is never held), no_space (fewer free bytes on the backup's drive than the plan copies), unreadable_row (an entry a step touches could not be looked at) ]. Refused (state kept_list_bad) when the backup's kept.txt holds a line that is not one relative path of plain names inside the backup (a drive, a share, a stream, ..): it is data in the backup, never followed outside it, job { id, name }, job_state (as jobs gives it), paused (a paused job is planned and run once all the same, as the window's play button runs it; a pause only stops the schedule), running (null) and running_state (not_told): a plan made while a run is going may see folders mid-change, first_run (null: the destination carries this job's marker; else first_run_values, the tray's first run into it, which run does the same way: missing (the backup folder is not there: run makes it, and the folders above it that are missing, under the nearest one that is there), empty (there and empty: run writes the job's marker), older_marker (an older VibeBackup's marker of this job: run takes it over, its unfinished copies are leftovers set aside once), take_over (the person said Use this folder anyway in the window, saved in the job: what is in the folder now is never removed, replaced or renamed (kept.txt), another job's old versions in it are set aside whole, and run writes this job's marker)), source { path, on_share }, destination { path, on_share, volume_serial (measured now, of the nearest folder there for a backup folder not made yet: run refuses another volume), free_bytes (measured now, for this account), marker { created, adopted } | null (null on a first run) }, complete (false: cut short, see the error), up_to_date (nothing to do), counts { new_files, changed_files, bytes_to_copy, removed_files (set aside as old versions: removed from the backup), removed_folders, new_folders, renamed, temps_set_aside (a run's unfinished copies, set aside), leftovers (an older VibeBackup's unfinished copies), source_files, source_bytes, backup_files, skipped (links and files kept only in the cloud, left out as the window leaves them out), not_for_command_line (files Windows keeps encrypted (EFS): left for VibeBackup's own run to copy, so they stay encrypted in the backup; never a failure, and they do not keep a plan from being ready), problems, not_compared_folders (cut by --max, the entry cap or the depth cap), too_deep_folders (deeper than 256 levels: not compared) }, safety { max_files, max_percent (0 and 0: the job's limit is off, and nothing is held), would_hold (the job's limit would hold the run; null when the plan was cut short: what was not compared could change it), would_remove, would_replace, run_anyway_pending (the window's Run anyway was pressed for the tray's next run), run_anyway_covers (that Run anyway covers this run; null when cut short), allowed { remove, replace } | null (--run-anyway given and the limit would hold: what this plan's run may remove and replace past the limit, no more) }, space { free_bytes, bytes_to_copy, fits }, items [ { op, change, path, from, bytes, folder, files, in_the_way } ] (op_values; paths from the job's folder, the person's own file names, exactly), items_total, more, problems [ { path, why, cause, lossy } ] (why_values, cause_values; at most 200), problems_total, skipped [ path ] (at most 200), skipped_total, not_for_command_line [ path ] (at most 200), not_for_command_line_total, elapsed_ms. Refused (state) when the job's saved folders cannot be used (their state; a saved path the window would not open as written: not_a_path), the two folders overlap where they really are (overlap), the destination is another job's (not_this_job) or has files and no marker of this job (no_marker: another disk on the same letter, say) and the person did not say Use this folder anyway, the drive or share of the backup is not there (not_connected), or a folder on the way is a link (link_in_path); error changed when a saved folder is replaced by another while it is compared (no rows). Past --max or the entry cap (--entries): error partial (time_limit or entry_cap); folders deeper than 256 levels: error partial (depth_cap, their count in detail; each listed in problems); the result kept, never ready.",
+    values: &[("op", OP_VALUES), ("change", CHANGE_VALUES), ("why", WHY_VALUES), ("cause", CAUSE_VALUES), ("job_state", STATE_VALUES), ("not_ready", NOT_READY_VALUES), ("first_run", FIRST_RUN_VALUES)],
     ..Cmd::EMPTY
 };
 
@@ -247,16 +269,17 @@ const RAN_RESULT: &str = "summary (counts and the job's name only, never a file 
 
 const RUN: Cmd = Cmd {
     name: "run",
-    purpose: "Back up a job once by a ready plan: the tray's own run, onto the job's own marked destination. It takes the job's run lock (the tray then skips its beat as busy), plans again, and runs only when that plan is the saved one row for row (else changed, nothing done); each step is checked again right before it acts. Every file it replaces or removes in the backup goes to the backup's old versions first. A plan is run once.",
+    purpose: "Back up a job once by a ready plan: the tray's own run, onto the job's own destination, on this PC's disks, a mapped drive or the network share the job is saved on. It takes the job's run lock (the tray then skips its beat as busy), plans again, and runs only when that plan is the saved one row for row (else changed, nothing done); each step is checked again right before it acts. A first run (first_run in the plan) claims the backup folder as the tray's first run does, after that check and before anything else. Every file it replaces or removes in the backup goes to the backup's old versions first. A plan is run once.",
     args: &[PLAN_ID_ARG],
     options: &[RUN_MAX, core::limit(1, 1000, 200, "How many steps that changed, failed or were not reached are listed.")],
     examples: &["run 001795410101797-63196", "run 001795410101797-63196 --max 5m --out ran.json"],
     result: RAN_RESULT,
     notes: &[
-        "Refused, nothing changed: not_found (no such plan, or more than 30 days old), refused with state done or interrupted (a plan is run once; an interrupted one too, also when its process was killed before the run began: history says whether it had begun; make a new plan), busy (state running: another run of this plan; state job_busy: the job's run lock is held, by the tray's run or restore of it or another command's run), refused with state paused (the person paused the job), changed (state rows_changed: items lists the rows that differ, { path, plan { op } | null, now { op } | null }, at most 50; job_changed: the job's folders, mode, exclusions, days or safety limit changed in the window; side_changed: a folder is another folder or volume than the plan's), refused with state needs_window (items: safety_stop, use_anyway_pending, older_marker, share: the person's yes or choice, in the window), no_space, data_link (a link in the job's own data folder), and the destination's states as plan gives them.",
+        "Refused, nothing changed: not_found (no such plan, or more than 30 days old), refused with state done or interrupted (a plan is run once; an interrupted one too, also when its process was killed before the run began: history says whether it had begun; make a new plan), busy (state running: another run of this plan; state job_busy: the job's run lock is held, by the tray's run or restore of it or another command's run), changed (state rows_changed: items lists the rows that differ, { path, plan { op } | null, now { op } | null }, at most 50; job_changed: the job's folders, mode, exclusions, days, safety limit or Use this folder anyway changed in the window; side_changed: a folder is another folder or volume than the plan's, or the backup folder is no longer as the plan's first run found it), refused with state safety_stop (the job's limit holds the run and the plan had no --run-anyway, or the run would go past what it allowed), no_space, data_link (a link in the job's own data folder), not_made (a first run could not make the backup folder, its marker or kept.txt before it took any step), claim_unfinished (a first run's claim took some steps, listed in items, then stopped: the backup folder holds what those steps made; history says the same), and the destination's states as plan gives them. A take-over uses the person's Use this folder anyway up, as the tray's does: once the job's folder is claimed, another folder in its place is refused (yes_used) until the person saves the job again with the tick. A take-over killed before its marker step leaves the yes as it was, so a new plan finishes it (kept.txt, written first, keeps what was there).",
+        "On a mapped drive or the network share a saved job names (never one an argument or a file names), the run goes the same way, by handle; Windows contacts that server as for any program, and the tray contacts it on every scheduled run anyway. Where the server gives no file ids, a file is proved the plan's by its size and time alone, and a folder by where Windows says it is; whether a held folder can be renamed on the server meanwhile is the server's rule, not this PC's: a folder that moved stops the run (side_changed) all the same.",
         "Every file operation of the run goes by handle, never by path: the engine's own run is handed the companion's operations (the tray's runs never are), which open each folder step by step as itself from the folders the run holds, refuse a link or a file in a folder's place (that step fails, link_in_way, nothing written through it), read a source file only through a handle proved the plan's file (128-bit id, size, time) before a byte is read, write each copy to the run's own temporary name made new inside the held backup folder and rename it into place by handle, move every replaced or removed file into the backup's old versions by handle (each folder of versions\\<run id> made one step at a time) and find it there before the step counts, and write the history line and the file list through the job's held data folder. Old versions and old file lists are pruned by the tray's next run, not by the command line. A file Windows keeps encrypted (EFS) is not copied by the command line: plan leaves it out (not_for_command_line; the engine's file list and record count it among the skipped, never a failure) and the tray's run copies it so it stays encrypted; one encrypted after the plan fails, encrypted. Each copy carries the file's other data streams (a download's mark among them) and its extended attributes, as the tray's copy does.",
         "While run runs it holds the job's run lock and its own data folder, the source folder (with one entry inside it, so it can be neither renamed nor emptied into a link), the backup folder, its .vibebackup folder and its marker, each opened as itself with reading and writing shared but never deleting: none of them, and no folder above them, can be renamed, moved or swapped for a link until the run ends. Before every step and about every half second during a long copy both folders are proved to be the held ones by their saved paths; one that is not stops the run there: partial, state side_changed. A link inside the source or the backup is never listed, read or written through: one put in a folder's place during the run makes that folder's steps changed.",
-        "partial: the run ran and some steps were not done (failed: the engine's own reasons, as the tray's run; changed: not as planned), or it stopped (time_limit, stopped, side_changed): result says exactly what was done. A run the engine stopped by the safety limit (the folders changed between the check and the run) records a held run, as the tray's: refused needs_window, and the tray then offers Run anyway.",
+        "partial: the run ran and some steps were not done (failed: the engine's own reasons, as the tray's run; changed: not as planned), or it stopped (time_limit, stopped, side_changed): result says exactly what was done. A run the engine stopped by the safety limit (the folders changed between the check and the run) records a held run, as the tray's: refused safety_stop; a new plan with --run-anyway (or the tray's Run anyway) answers it.",
         "Plan again for the rest: a stopped or killed run needs no repair. The run's old versions and file list stay; a killed run leaves no history line, and the next run (the tray's or a plan's) compares afresh, an unfinished copy of the job's own going to old versions, never deleted.",
     ],
     values: &[("result", RESULT_VALUES), ("message_code", MESSAGE_VALUES), ("op", OP_VALUES), ("row_result", ROW_RESULT_VALUES), ("why", WHY_VALUES), ("step", STEP_VALUES), ("cause", CAUSE_VALUES), ("stopped", STOPPED_VALUES)],
@@ -275,8 +298,8 @@ const HISTORY: Cmd = Cmd {
         core::limit(1, 1000, 50, "How many runs are listed; with --run, how many lines of its file list."),
     ],
     examples: &["history Projects", "history Projects --limit 5", "history Projects --run 2026-11-24_090000 --limit 500"],
-    result: "summary (counts, times and the job's own name, cleaned and capped: never a file name), job { id, name }, running (null) and running_state (not_told), history_file (read, missing or unreadable), runs [ { id, start, end, result, message_code, history_line_failed, copied, new, changed, removed, versioned, failed, skipped, encrypted, bytes, would_remove, would_replace } ], runs_total, more, unfinished [ id ] (runs with a file list and no record, newest first, at most 20: cut short by a crash or a kill, or the run going now), unfinished_total, torn_lines (lines the engine did not finish writing), applies [ { plan, state (mark_values: claimed (checking, nothing changed yet), started (running now: its process lives), done, refused (the run did not start: nothing changed; the plan may be run again), interrupted (its process ended first)), began (began_values, interrupted only: whether the run had begun changing the backup, by its file list), run_id, started, ended, result, message_code, counts, rows, stopped, error { code, state } | null } ] (the command line's runs of this job, newest first, at most 20), applies_total, restores [ { id, state (restore_state_values: pending (copying now: its process lives), copied (checked, about to take its name), done, not_done, interrupted (its process ended first; settled by whether the file is there with the kept version's bytes)), path, run, to, file, temp (interrupted only: the temporary file it may have left in to, ~vb<12 hex>.tmp; never the file itself), bytes, started, ended, error { code, state } | null } ] (at most 20), restores_total, settled (records settled by this command). With --run: run (as in runs, or null when only its file list is left), file_list (read, missing: pruned with the run's old versions, or unreadable), files [ { change, path, bytes, from (renamed), note, why, step, cause } ] (line_values, note_values, why_values, step_values, cause_values; failures first; the person's file names, exactly), files_total, more, failures [ { path, why, step, cause } ] (the record's own, at most 200), failures_total.",
-    values: &[("result", RESULT_VALUES), ("message_code", MESSAGE_VALUES), ("change", LINE_VALUES), ("note", NOTE_VALUES), ("why", WHY_VALUES), ("step", STEP_VALUES), ("cause", CAUSE_VALUES), ("mark", MARK_VALUES), ("began", BEGAN_VALUES), ("restore_state", RESTORE_STATE_VALUES)],
+    result: "summary (counts, times and the job's own name, cleaned and capped: never a file name), job { id, name }, running (null) and running_state (not_told), history_file (read, missing or unreadable), runs [ { id, start, end, result, message_code, history_line_failed, copied, new, changed, removed, versioned, failed, skipped, encrypted, bytes, would_remove, would_replace } ], runs_total, more, unfinished [ id ] (runs with a file list and no record, newest first, at most 20: cut short by a crash or a kill, or the run going now), unfinished_total, torn_lines (lines the engine did not finish writing), applies [ { plan, state (mark_values: claimed (checking, nothing changed yet), claiming (a first run claiming its backup folder now, each step in claim_steps written before it is taken: its process lives; one whose process ended is settled interrupted, or claim_unfinished when it had begun a step), started (running now: its process lives), done, refused (the run did not start: nothing changed; the plan may be run again), interrupted (its process ended first), claim_unfinished (a first run's claim took some steps on the backup folder and then stopped; the engine never ran; a plan is run once)), began (began_values, interrupted only: whether the run had begun changing the backup, by its file list), run_id, started, ended, result, message_code, counts, rows, stopped, claim_steps [ claim_step_values: made_folder, made_store, kept_list, others_set_aside, marker ] (a first run's claim: the steps it took), error { code, state } | null } ] (the command line's runs of this job, newest first, at most 20), applies_total, restores [ { id, state (restore_state_values: pending (copying now: its process lives), copied (checked, about to take its name), done, not_done, interrupted (its process ended first; settled by whether the file is there with the kept version's bytes, looked for only on this PC's disks)), path, run, to, file, temp (interrupted only: the temporary file it may have left in to, ~vb<12 hex>.tmp; never the file itself), into_backup, set_aside (the name the file in its place got beside it, or the old versions folder's run id; null), bytes, started, ended, error { code, state } | null } ] (at most 20), restores_total, settled (records settled by this command). With --run: run (as in runs, or null when only its file list is left), file_list (read, missing: pruned with the run's old versions, or unreadable), files [ { change, path, bytes, from (renamed), note, why, step, cause } ] (line_values, note_values, why_values, step_values, cause_values; failures first; the person's file names, exactly), files_total, more, failures [ { path, why, step, cause } ] (the record's own, at most 200), failures_total.",
+    values: &[("result", RESULT_VALUES), ("message_code", MESSAGE_VALUES), ("change", LINE_VALUES), ("note", NOTE_VALUES), ("why", WHY_VALUES), ("step", STEP_VALUES), ("cause", CAUSE_VALUES), ("mark", MARK_VALUES), ("claim_step", CLAIM_STEP_VALUES), ("began", BEGAN_VALUES), ("restore_state", RESTORE_STATE_VALUES)],
     ..Cmd::EMPTY
 };
 
@@ -296,21 +319,30 @@ const VERSIONS: Cmd = Cmd {
 
 const RESTORE: Cmd = Cmd {
     name: "restore",
-    purpose: "Save a copy of one old version kept in the job's backup into a folder you name, under the file's own name: never over a file that is there, never into a job's source or backup folder. The version is picked from the backup's own list of old versions by its path and the run that kept it (exactly as versions lists them); the copy is checked byte for byte against the kept one before it takes its name. Putting a version back into the backup, or into the source, stays in the window.",
+    purpose: "Put one old version kept in the job's backup back, as the window's Old versions tab does: --into-backup puts it back at its place in the backup (the file there now set aside as an old version first, as the window's Restore), --to saves a copy into a folder you name (the window's Save as): into a job's source folder the file there now is first renamed beside it (name (before restore).ext), as the window does; elsewhere a file of that name is refused unless --replace (then it is renamed beside it the same way: never lost). The version is picked from the backup's own list of old versions by its path and the run that kept it (exactly as versions lists them); the copy is checked byte for byte against the kept one before it takes its name.",
     args: &[
         JOB,
         Arg { name: "path", ty: Type::Text("path in the backup"), required: true, many: false, meaning: "The file's path exactly as versions lists it (from the job's folder, \\ between names; a second copy one run kept ends in \" (2)\"): never a full path, never . or ..; a leading .\\ is dropped, for a name that starts with -." },
     ],
     options: &[
         Opt::value("--run", Type::Text("run id"), Def::None, "The run that kept that version, as versions lists it: YYYY-MM-DD_HHMMSS. Needed."),
-        Opt::value("--to", Type::Path, Def::None, "The folder the copy goes into: one that is there, on this PC's own disks (no share, no mapped drive, no symbolic link at it or on the way to it; a junction onto a folder of a local disk is judged by where it leads), not inside VibeBackup's own folders and not inside any job's source or backup. Without --to the version would go back into the backup, which stays in the window (needs_window)."),
-        Opt::value("--max", Type::Duration { min_ms: 1000, max_ms: 600_000 }, Def::Text("110s"), "The longest the copy may take, 1s to 10m: past it nothing is written (the part copied is removed) and it answers refused (state time_limit)."),
+        Opt::value("--to", Type::Path, Def::None, "The folder the copy goes into, one that is there: on this PC's disks (no symbolic link at it or on the way to it; a junction onto a folder of a local disk is judged by where it leads), on a mapped drive, or on the network share a saved job is on; not inside VibeBackup's own folders and not inside a job's backup folder (--into-backup is the way back into a backup). Into a job's source folder the file there now is renamed beside it first, as the window does."),
+        Opt::flag("--into-backup", "Put the version back at its place in the job's backup, as the window's Restore: under the job's run lock, the version copied to the job's own temporary name first, then the backup's file there now set aside as an old version (versions lists it under this restore's own run id), then the copy put in its place; a failure puts the set-aside file back."),
+        Opt::value("--as", Type::Text("file name"), Def::None, "With --to: save the copy under this name instead of the file's own (one name: no folder, no colon; no device or shell name)."),
+        Opt::flag("--replace", "With --to: a file of that name in the folder is renamed beside it first (name (before restore).ext, the first free one), never lost, and the copy takes the name; without it such a file is refused (exists), except in a job's source folder, where the window renames it aside too."),
+        Opt::value("--max", Type::Duration { min_ms: 1000, max_ms: core::DAY_MS }, Def::Text("110s"), "The longest the copy may take, 1s to 24h (give a --max shorter than the time you wait for the answer): past it nothing is written (the part copied is removed) and it answers refused (state time_limit)."),
     ],
-    examples: &["restore Projects \"Finance\\budget.xlsx\" --run 2026-11-23_090000 --to C:\\Users\\me\\Desktop", "restore Projects notes.txt --run 2026-11-24_090000 --to D:\\Restored --out restored.json"],
-    result: "summary (the job's name and the size only, never a file name), job { id, name }, path (the version's path in the backup, as given), run, to (the folder, as checked), file (the copy's full path), bytes, verified (true: the copy's bytes are the kept version's, by SHA-256 of both), record (the restore's id in history). The file in the backup and the job's folders are not changed.",
+    examples: &[
+        "restore Projects \"Finance\\budget.xlsx\" --run 2026-11-23_090000 --into-backup",
+        "restore Projects \"Finance\\budget.xlsx\" --run 2026-11-23_090000 --to C:\\Users\\me\\Projects\\Finance",
+        "restore Projects notes.txt --run 2026-11-24_090000 --to D:\\Restored --as \"notes (yesterday).txt\" --out restored.json",
+        "restore Projects notes.txt --run 2026-11-24_090000 --to C:\\Users\\me\\Desktop --replace",
+    ],
+    result: "summary (the job's name and the size only, never a file name), job { id, name }, path (the version's path in the backup, as given), run, to (the folder, as checked; with --into-backup the backup folder), file (the copy's full path), set_aside (what was in its place and where it went: { name } of the file renamed beside it in --to, or { run_id } of the old versions folder the backup's file went to; null when nothing was there), bytes, verified (true: the copy's bytes are the kept version's, by SHA-256 of both), record (the restore's id in history).",
     notes: &[
-        "Refused, nothing written: needs_window (items: into_backup without --to; into_job_folder when --to is a job's source or backup or inside one, judged by where the folders really are), no_such_version (no old version at that path in that run: the path and the run must be exactly as versions lists them; a link on the way is none), exists (a file or folder of that name is in --to already: it is never replaced or renamed), time_limit, changed_while_reading (the kept version changed while it was copied), not_verified (the copy's bytes were not the kept version's: the copy is removed), share (the backup is on a network share: restore reads this PC's own disks only this round), and the guard's states for --to (link, network, not_a_folder, no_folder, own_folder, system_folder when elevated, ...).",
-        "Order: a pending record (history) first, then a temporary file ~vb<12 hex>.tmp made new inside --to through the folder held open, filled from the kept version read as itself (no link followed) in parts, flushed, read back and compared, then renamed to its name by the same handle, never replacing anything. A restore killed before the rename can leave that temporary file in --to (history names it); the file's own name is only ever the whole, checked copy. history settles a dead restore's record only when it has this app's own record shape, and calls it done only when the file is there with the copied hash.",
+        "Refused, nothing written: usage (neither or both of --to and --into-backup), no_such_version (no old version at that path in that run: the path and the run must be exactly as versions lists them; a link on the way is none), exists (a file or folder of that name is in --to and no --replace, or a folder of that name with --replace: a folder is never renamed aside), into_backup_folder (--to is a job's backup folder or inside one), job_busy (--into-backup while the job's run lock is held: the tray's run or restore, or a command's), time_limit, changed_while_reading (the kept version changed while it was copied), not_verified (the copy's bytes were not the kept version's: the copy is removed), not_put_back (--into-backup: the copy could not take the file's place; the backup's file was put back), this_pc_share (--to is a share on this PC itself, also through a mapped drive letter: never opened), and the guard's states for --to (link, not_a_folder, no_folder, own_folder, system_folder when elevated, unknown_server for a share no saved job is on and no drive letter maps, ...).",
+        "Order: a pending record (history) first, then a temporary file made new inside the folder held open (~vb<12 hex>.tmp in --to; the job's own temporary name in the backup), filled from the kept version read as itself (no link followed) in parts, flushed, read back and compared, recorded copied, then the file there now renamed aside (beside it, or into old versions) and the copy renamed to its name by the folder's handle; never replacing anything. A restore killed before the rename can leave that temporary file (history names it in --to; in the backup the job's next run sets it aside); the file's own name is only ever the whole, checked copy; when the copy cannot take its name and the file renamed aside cannot be renamed back either, error.items names it ({ set_aside { name } }), as the record does. history settles a dead restore's record only when it has this app's own record shape, and calls it done only when the file is there with the copied hash.",
+        "On a mapped drive or a saved job's share (the backup, or --to) Windows contacts that server as for any program; the window's Save as reaches the same places. Where the server gives no file ids, the kept version is proved unchanged between parts by its size and time alone.",
     ],
     values: &[("restore_state", RESTORE_STATE_VALUES)],
     ..Cmd::EMPTY
@@ -366,7 +398,7 @@ const STATES: &[&str] = &[
     PROFILE_OFF_PC,
     // run's, restore's and history's own.
     "needs_window", "paused", "job_busy", "rows_changed", "job_changed", "side_changed", "no_space", "data_link", "plan_damaged", "unmarked", "nothing_to_do", "interrupted", "lock_failed", "stopped", "files_failed", "run_failed", "held",
-    "share", "no_such_version", "changed_while_reading", "not_verified", "not_saved", "kept_list_bad",
+    "share", "no_such_version", "changed_while_reading", "not_verified", "not_saved", "kept_list_bad", "safety_stop", "not_made", "into_backup_folder", "not_put_back", "claim_unfinished", "yes_used",
     // A dev-hooks build (live checks) without its dev home; never said by a shipped build.
     "no_dev_home",
     // The run module's refusals and the states a run ends in (an older run file's error is rebuilt
@@ -383,21 +415,21 @@ pub static APP: core::App = core::App {
     title: "VibeBackup",
     exe: "VibeBackup-cli.exe",
     version: crate::VERSION,
-    purpose: "Reads the backup jobs saved in VibeBackup (how each one stands, what a run would do now, its past runs and the old versions in its backup), runs a job once by a ready plan with the tray's own run, and saves a copy of a kept old version into a folder you name. It never changes a job, pauses or resumes one, answers a safety stop or claims a new backup folder, and it does not judge whether a backup is enough.",
+    purpose: "Reads the backup jobs saved in VibeBackup (how each one stands, what a run would do now, its past runs and the old versions in its backup), runs a job once by a ready plan with the tray's own run (on this PC's disks, a mapped drive or the network share the job is saved on; a first run included; Run anyway given with the plan), and puts a kept old version back: into the backup, into the source (the file there renamed aside first) or into any folder you name. It never adds, changes, pauses, resumes or removes a job (that stays in the window), and it does not judge whether a backup is enough.",
     internal: INTERNAL,
     servers: "with no drive letter mapped to it",
     commands: &[JOBS, PLAN, RUN, HISTORY, VERSIONS, RESTORE, START, STATUS, STOP, RUNS, core::HELP, core::VERSION, DETACHED],
     states: STATES,
     reads_files: true,
     notes: &[
-        "It backs up only by run <plan id> (or start run), and then by the tray's own run: the same old versions, kept.txt, history line and file list, so the tray carries on from it and it from the tray. plan changes nothing in either folder and saves a ready dry run under plan_id (VibeBackup's own plans folder; 30 days). run takes the job's own run lock (the tray then skips that job's beat and says it is busy; a run or restore of the tray's makes run busy), plans again, judges every rule plan judged once more, and runs only when the new plan is the saved one row for row; then every step is checked again right before it acts. A plan is run once. No undo: every file a run replaced or removed was kept as an old version first, and restore saves a copy of one anywhere you name.",
-        "It never changes a job, pauses or resumes one, and never answers a person's question: Run anyway after a safety stop, Use this folder anyway, the first run into a new or emptied folder (a destination counts only when it carries this job's marker, .vibebackup\\job.json with the job's id, written by this VibeBackup), a run of a paused job, putting an old version back into the backup or into the source, and backing up a folder on a network share stay with the person, in VibeBackup's window or tray (needs_window, paused). The tray keeps its view of the jobs in memory: it learns of a command line's run when it next reads a job's history.",
-        "Every folder comes from a job the person saved in the window, picked by its name or id; the only folder an argument names is restore's --to, which must be on this PC's own disks. A saved folder on a network share is read by plan and versions there (and that server contacted) because the person saved it; Windows finds that server by its name as for any program, so a one-label name may go out by LLMNR or mDNS to the whole local network, or as a NetBIOS query. run and restore open no share. VibeBackup's own folders are named without Windows checking them, and a profile kept on a server is never opened: every command but help and version then answers profile_off_pc, and an output into those folders is refused (own_folder) by its text alone. A share on this PC itself (\\\\localhost, \\\\127.0.0.1, its own name) is never opened. jobs and history open no source or destination at all.",
+        "It backs up only by run <plan id> (or start run), and then by the tray's own run: the same old versions, kept.txt, history line and file list, so the tray carries on from it and it from the tray. plan changes nothing in either folder and saves a ready dry run under plan_id (VibeBackup's own plans folder; 30 days). run takes the job's own run lock (the tray then skips that job's beat and says it is busy; a run or restore of the tray's makes run busy), plans again, judges every rule plan judged once more, and runs only when the new plan is the saved one row for row; then every step is checked again right before it acts. A plan is run once. No undo: every file a run replaced or removed was kept as an old version first, and restore puts one back (into the backup, into the source or anywhere you name), never losing what was in its place.",
+        "It never changes a job, pauses or resumes one: what the person saved in the window decides, as in the tray. A destination counts when it carries this job's marker (.vibebackup\\job.json with the job's id); a first run claims one as the tray's first run does: a folder not there yet or empty, an older VibeBackup's marker of the job, or a folder the person said Use this folder anyway to (saved in the job). Another job's folder, or one with files and no marker, without that yes, is refused (not_this_job, no_marker). A paused job runs once by a plan, as the window's play button runs it. The job's own safety limit holds a run as the tray's does (off means off); Run anyway is plan --run-anyway, bound to the numbers it saw. The tray keeps its view of the jobs in memory: it learns of a command line's run when it next reads a job's history, and a Use this folder anyway the command line's take-over used up stays ticked in the job (only the window writes jobs), so the command line records it as used up for that job as saved: until the person saves the job again with the tick, another folder in the backup's place is refused as the tray would refuse it.",
+        "Every folder comes from a job the person saved in the window, picked by its name or id; the only folder an argument names is restore's --to (this PC's disks, a mapped drive, or a share a saved job is on). A saved folder on a network share or a mapped drive is read, backed up into and restored from there (and that server contacted) because the person saved it, as the tray does on every scheduled run; Windows finds that server by its name as for any program, so a one-label name may go out by LLMNR or mDNS to the whole local network, or as a NetBIOS query. A server named only in a plan file, a record, kept.txt or a marker is never contacted. VibeBackup's own folders are named without Windows checking them, and a profile kept on a server is never opened: every command but help and version then answers profile_off_pc, and an output into those folders is refused (own_folder) by its text alone. A share on this PC itself (\\\\localhost, \\\\127.0.0.1, its own name) is never opened. jobs and history open no source or destination at all.",
         "A link (symbolic link, junction) is never followed: inside a source or a backup it is left out as the window leaves it out, never listed, read or written through, and a saved folder reached through one stops plan, versions, run and restore (link_in_path) where the window would follow it. A file kept only in the cloud (OneDrive and the like) is never opened and a folder kept only there is never listed, so nothing is downloaded.",
-        "The safety limit (a run that would remove or replace more files than the job allows, or empty the backup because its source is suddenly empty) is judged on the plan as first proposed: plan says would_hold and ready false, run refuses (needs_window, safety_stop), and no option answers it. A missing source is the tray's own failure (source_missing), never a backup of nothing.",
+        "The job's safety limit (a run that would remove or replace more files than the job allows, or empty the backup because its source is suddenly empty) is judged on the plan as first proposed, by the engine's own rule: plan says would_hold and ready false, run refuses (safety_stop), unless the plan was made with --run-anyway (the window's Run anyway): then that run may go past the limit as far as the plan's own counts and no further. A job whose limit is off is never held, as in the tray. A missing source is the tray's own failure (source_missing), never a backup of nothing.",
         "File and folder names in a source or a backup are the person's data and outside text: they appear as values in plan, run, history --run and versions lists, exactly as on disk (lossy: true where not valid Unicode), and never in summary. A name that reads like an instruction is still only a name. Run results, failures and notes are code words (message_code, why, step, cause, note), never the window's sentences.",
         "What the tray keeps only in memory (a job waiting for its drive, queued behind another run, its live progress) is not readable here, nor whether a run is going: only VibeBackup itself can tell (running is null, running_state not_told). A run that left a file list without a record says last_run: unfinished.",
-        "It never opens a window or a dialog, never asks for administrator rights (an elevated shell changes nothing it does: it still runs only the saved jobs onto their own marked folders and says elevated true; shadow copies of open files are not part of VibeBackup at all), never changes the window's settings, jobs or state, never takes the app's own lock (only a job's run lock, while its own run runs), never starts a program other than its own background copy (start run) and never checks for updates.",
+        "It never opens a window or a dialog, never asks for administrator rights (an elevated shell changes nothing it does: it still runs only the saved jobs onto their own folders and says elevated true; shadow copies of open files are not part of VibeBackup at all), never changes the window's settings, jobs or state, never takes the app's own lock (only a job's run lock, while its own run or restore into the backup runs), never starts a program other than its own background copy (start run) and never checks for updates.",
         "Times are local RFC 3339 with the offset; sizes are bytes; unknown is null, never a made-up 0. Only summary uses words for numbers.",
     ],
     on_panic: Some(mark_failed),
@@ -531,7 +563,8 @@ impl Places for Saved<'_> {
 }
 
 fn saved<'a>(jobs: &[Job], s: &'a Services) -> Saved<'a> {
-    let servers = jobs.iter().flat_map(|j| [&j.source, &j.dest]).filter_map(|p| p.to_str().and_then(guard::server_of)).collect();
+    // A server that is this PC itself is never taken, also when a job was saved on it.
+    let servers = jobs.iter().flat_map(|j| [&j.source, &j.dest]).filter_map(|p| p.to_str().and_then(guard::server_of)).filter(|srv| !this_pc_server(srv, &s.this_pc)).collect();
     Saved { servers, svc: s }
 }
 
@@ -587,6 +620,12 @@ pub struct RestoreLine {
     pub run: String,
     /// `--to` as given (judged by the guard in the body).
     pub to: Option<OsString>,
+    /// `--into-backup`: back to its place in the backup (the window's Restore).
+    pub into_backup: bool,
+    /// `--as`: another file name in `--to` (judged in the body).
+    pub as_name: Option<String>,
+    /// `--replace`: a file of that name in `--to` is renamed aside first.
+    pub replace: bool,
     pub max: Duration,
 }
 
@@ -594,7 +633,7 @@ pub struct RestoreLine {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Line {
     JobList,
-    Plan { job: String, max: Duration },
+    Plan { job: String, max: Duration, entries: u64, run_anyway: bool },
     Run(RunLine),
     /// `start run ...`: its line for the copy is made in the body (`core::command_line`).
     Start(RunLine),
@@ -650,7 +689,7 @@ pub fn prepare(p: &core::Parsed) -> Result<Line, Usage> {
     };
     Ok(match p.name() {
         "jobs" => Line::JobList,
-        "plan" => Line::Plan { job: job()?, max: max() },
+        "plan" => Line::Plan { job: job()?, max: max(), entries: p.number("--entries").unwrap_or(ENTRY_CAP), run_anyway: p.given("--run-anyway") },
         "run" => {
             let plan = p.arg_str(0)?.unwrap_or_default();
             if !is_plan_id(plan) {
@@ -691,7 +730,19 @@ pub fn prepare(p: &core::Parsed) -> Result<Line, Usage> {
             let Some(path) = rel_path(given) else { return Err(bad("restore takes the version's path as versions lists it (from the job's folder, \\ between names), never a full path, . or .., and no control characters.", given)) };
             let Some(run) = p.str("--run")? else { return Err(core::usage(&APP, cmd, "restore needs --run: the run that kept the version, as versions lists it (such as 2026-11-24_090000).", None)) };
             let run = run_id(run)?;
-            Line::Restore(RestoreLine { job: job()?, path, run, to: p.text("--to").map(OsStr::to_os_string), max: max() })
+            let (to, into_backup) = (p.text("--to").map(OsStr::to_os_string), p.given("--into-backup"));
+            if to.is_some() == into_backup {
+                return Err(core::usage(&APP, cmd, "restore needs either --to (a folder the copy goes into) or --into-backup (back to its place in the backup), not both.", None));
+            }
+            let as_name = match p.str("--as")? {
+                Some(n) if into_backup => return Err(bad("--as goes with --to (--into-backup puts the version back under its own name).", n)),
+                Some(n) if n.is_empty() || n.chars().count() > 255 || n.contains(['\\', '/', ':']) || n.chars().any(char::is_control) => return Err(bad("--as takes one file name (no folder, no colon, at most 255 characters).", n)),
+                n => n.map(str::to_string),
+            };
+            if into_backup && p.given("--replace") {
+                return Err(core::usage(&APP, cmd, "--replace goes with --to (--into-backup always sets the backup's file aside as an old version first).", None));
+            }
+            Line::Restore(RestoreLine { job: job()?, path, run, to, into_backup, as_name, replace: p.given("--replace"), max: max() })
         }
         "status" => Line::Status(p.args[0].clone()),
         // The table's run-id type has judged it.
@@ -784,7 +835,7 @@ fn body(l: Line, call: &Call, s: &Services, off_pc: &[PathBuf]) -> Outcome<J> {
         // folders is not on this PC.
         _ if !off_pc.is_empty() => Outcome::fail(Failure::refused("One of VibeBackup's own folders is not on this PC (this user's profile is kept on a server), so the saved jobs were not read.", PROFILE_OFF_PC)),
         Line::JobList => jobs_cmd(s, call),
-        Line::Plan { job, max } => plan_cmd(&job, max, s, call),
+        Line::Plan { job, max, entries, run_anyway } => plan_cmd(&job, max, entries, run_anyway, s, call),
         Line::Run(q) => run_cmd(&q, s, &Hooks::none()),
         Line::Start(q) => into_outcome(start_run(&q, call, s)),
         Line::Detached { id, file, line } => detached(id, file, &line, s),
@@ -1445,6 +1496,13 @@ fn drive_remote(d: u8) -> bool {
 /// link on the way is ever followed (it is reported instead). Each step's handle is closed once the
 /// next is open; the caller closes the folder's after its one use (`reopen`, per listing).
 fn open_folder(c: &Checked) -> Result<H, Reach> {
+    open_folder_as(c, SHARE_ALL)
+}
+
+/// `open_folder`, its last folder opened with `share` (a run's hold: never deleting, so neither it
+/// nor a folder above it can be renamed while held; on a share, as far as its server keeps that
+/// rule).
+fn open_folder_as(c: &Checked, share: u32) -> Result<H, Reach> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, OPEN_EXISTING, SYNCHRONIZE};
     let v: Vec<u16> = c.as_path().as_os_str().encode_wide().collect();
@@ -1464,8 +1522,10 @@ fn open_folder(c: &Checked) -> Result<H, Reach> {
     let shown = |upto: usize| -> PathBuf { guard_shown(&v[..upto]) };
     let mut z = root.clone();
     z.push(0);
+    let steps = v[root_end.min(v.len())..].split(|&x| x == bs).filter(|p| !p.is_empty()).count();
+    let root_share = if steps == 0 { share } else { FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE };
     // SAFETY: a NUL-ended path; list and attribute rights only; the handle is owned by `H`.
-    let h = unsafe { CreateFileW(z.as_ptr(), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut()) };
+    let h = unsafe { CreateFileW(z.as_ptr(), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, root_share, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut()) };
     if h == INVALID_HANDLE_VALUE {
         let e = std::io::Error::last_os_error();
         return Err(match e.raw_os_error() {
@@ -1478,14 +1538,17 @@ fn open_folder(c: &Checked) -> Result<H, Reach> {
         return Err(Reach::Elsewhere);
     }
     let mut at = root_end;
+    let mut step = 0;
     for part in v[root_end.min(v.len())..].split(|&x| x == bs) {
         let start = at;
         at += part.len() + 1;
         if part.is_empty() {
             continue;
         }
+        step += 1;
         let upto = (start + part.len()).min(v.len());
-        let next = match open_in(&cur, part, false) {
+        let opened = if step == steps && share != SHARE_ALL { nt_rel(cur.0, part, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, share, NT_OPEN, OPT_DIR | OPT_SYNC | OPT_AS_ITSELF | 0x4000).map(|(h, _)| h) } else { open_in(&cur, part, false) };
+        let next = match opened {
             Ok(n) => n,
             Err(e) if missing(&e) => return Err(Reach::Missing(shown(upto))),
             Err(e) if e.raw_os_error() == Some(267) => return Err(Reach::NotAFolder(shown(upto))),
@@ -1703,6 +1766,14 @@ impl Budget {
     fn add(&self, n: usize) {
         self.entries.fetch_add(n as u64, Ordering::Relaxed);
     }
+
+    /// The entry cap was met by a listing (it may have been cut there).
+    fn cap_met(&self) {
+        let mut cut = locked(&self.cut);
+        if cut.is_none() {
+            *cut = Some("entry_cap");
+        }
+    }
 }
 
 /// A file's or folder's identity: volume serial and file id.
@@ -1730,7 +1801,7 @@ fn reopen(root: &Checked, id: Option<FileId>, parts: &[Vec<u16>]) -> Again {
         Err(Reach::NotConnected(w) | Reach::Failed(_, w)) => return Again::Failed("gone", std::io::Error::other(w)),
         Err(_) => return Again::Changed,
     };
-    if cur.id() != id {
+    if folder_key(&cur) != id {
         return Again::Changed;
     }
     for p in parts {
@@ -1839,12 +1910,18 @@ impl Lister for Tree {
                 return Err(self.refuse(rel, os_code(&e), e));
             }
         }
-        let entries = list_dir(&here, self.budget.room()).map_err(|e| {
+        let room = self.budget.room();
+        let entries = list_dir(&here, room).map_err(|e| {
             let code = os_code(&e);
             self.refuse(rel, code, e)
         })?;
         drop(here);
         self.budget.add(entries.len());
+        // A listing that filled the room may have been cut there: the cap was met, said as such
+        // (a plan that stopped at the cap in its last folder was once taken for whole).
+        if entries.len() as u64 >= room {
+            self.budget.cap_met();
+        }
         Ok(entries
             .into_iter()
             .map(|e| {
@@ -1969,6 +2046,208 @@ fn open_destination(job: &Job, dst: &Checked) -> Result<(H, Marker), Failure> {
         Mark::Linked => Err(Failure::refused("The backup's own folder (.vibebackup) or its marker is a link, which the command line never follows, so nothing was read.", "linked_store").with_path(&job.dest)),
         Mark::Unreadable(w) => Err(Failure::refused("The job's backup folder could not be read to find its marker, so nothing was read.", "unreadable").with_path(&job.dest).with_detail(w)),
     }
+}
+
+/// How the backup folder stands for a run (F20, as the tray's run judges it, `run::run`'s
+/// `dest_state` arms): this job's own (adopted marker), or one the tray's first run claims.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum First {
+    /// This job's marker, adopted: an ordinary run.
+    No,
+    /// Not there: the run makes it (and the folders above it that are missing).
+    Missing,
+    /// There, nothing in it but a drive's housekeeping: the run writes the marker.
+    Empty,
+    /// This job's marker from an older build: the run marks it adopted.
+    Older,
+    /// "Use this folder anyway", saved in the job, on a folder with files (another job's marker,
+    /// or none): what is in it is kept (kept.txt), another job's old versions are set aside whole
+    /// (named by the marker's owner, cleaned as the engine's `keep_others` cleans it), and the
+    /// run writes this job's marker.
+    TakeOver { owner: String },
+}
+
+impl First {
+    fn word(&self) -> Option<&'static str> {
+        match self {
+            First::No => None,
+            First::Missing => Some("missing"),
+            First::Empty => Some("empty"),
+            First::Older => Some("older_marker"),
+            First::TakeOver { .. } => Some("take_over"),
+        }
+    }
+}
+
+/// A "Use this folder anyway" the command line's take-over used up (`adopt-<job id>.json` in its
+/// plans folder): the tray clears the job's tick after its own claim, the command line cannot write
+/// jobs.json, so it keeps this record instead. It belongs to the job AS SAVED (its hash): saved
+/// again with the tick (any change), the yes is a fresh one.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SpentYes {
+    job_id: String,
+    job_hash: String,
+    /// The folder the take-over claimed (volume serial and file id, hex).
+    folder: Option<String>,
+    spent_ms: i64,
+    /// The take-over's process while it claims (pid and start): a record whose owner is gone and
+    /// whose claim is not `done` is judged again (`adopt_stands`).
+    owner_pid: Option<u32>,
+    owner_started: Option<i64>,
+    /// The claim's marker step began (written before it is taken).
+    marker_begun: bool,
+    /// The claim completed (the marker written).
+    done: bool,
+}
+
+fn spent_name(id: &str) -> String {
+    format!("adopt-{id}.json")
+}
+
+/// The job as saved, hashed (SHA-256 of its JSON).
+fn job_hash(job: &Job) -> Option<String> {
+    let mut d = Digest::new()?;
+    d.add(serde_json::to_string(job).ok()?.as_bytes()).then_some(())?;
+    d.hex()
+}
+
+/// Whether the job's saved "Use this folder anyway" still stands: ticked, and not used up by a
+/// command-line take-over of this very saved job. A record that cannot be read counts as used up
+/// (fails closed: no second take-over on a guess).
+fn adopt_stands(job: &Job, s: &Services) -> bool {
+    if !job.adopt {
+        return false;
+    }
+    let plans = match plans_folder(s, false) {
+        Ok(Some(p)) => p,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    let r = match plans.read_capped(&spent_name(&job.id), MARK_CAP) {
+        Err(ReadRefusal::Missing) => return true,
+        Ok(b) => match serde_json::from_slice::<SpentYes>(&b) {
+            Ok(r) => r,
+            Err(_) => return false,
+        },
+        Err(_) => return false,
+    };
+    if r.job_id != job.id || Some(&r.job_hash) != job_hash(job).as_ref() {
+        return true;
+    }
+    if r.done || r.owner_pid.is_some_and(|pid| (s.alive)(pid, r.owner_started)) {
+        return false;
+    }
+    // A take-over killed before it completed (F22): its marker step never began, so the yes was
+    // never used (kept.txt already guards what was in the folder); else it was used only when the
+    // folder it claimed now carries this job's marker, and a folder that cannot be told so (another
+    // folder in its place, not there) keeps it used (fails closed).
+    if !r.marker_begun {
+        return true;
+    }
+    let places = saved(std::slice::from_ref(job), s);
+    let Ok(c) = saved_path(&job.dest, &places, s) else { return false };
+    let Ok(dh) = open_folder(&c) else { return false };
+    if ident_text(folder_key(&dh)) != r.folder {
+        return false;
+    }
+    !matches!(read_mark(&dh, &job.id), Mark::Ours(_))
+}
+
+/// The used-up-yes record of `job` updated (read, changed, written whole); a record that is not
+/// there or not this app's is left alone.
+fn update_spent(job: &Job, s: &Services, f: impl FnOnce(&mut SpentYes)) -> Result<(), AtError> {
+    let Ok(Some(plans)) = plans_folder(s, false) else { return Err(AtError::Missing) };
+    let mut r: SpentYes = plans.read_capped(&spent_name(&job.id), MARK_CAP).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or(AtError::Missing)?;
+    f(&mut r);
+    plans.write(&spent_name(&job.id), &serde_json::to_vec_pretty(&r).unwrap_or_default(), true)
+}
+
+/// The yes recorded as used up, before the take-over touches the folder (F17), with this process
+/// as its owner until the claim is done.
+fn spend_yes(job: &Job, folder: Option<FileId>, s: &Services) -> Result<(), Failure> {
+    let unmarked = |d: String| Failure::new("io", "The take-over could not be recorded first, so nothing was backed up.").with_state("unmarked").with_detail(d);
+    let plans = plans_folder(s, true).map_err(|f| unmarked(f.message.clone()))?.ok_or_else(|| unmarked("no plans folder".into()))?;
+    let rec = SpentYes {
+        job_id: job.id.clone(),
+        job_hash: job_hash(job).ok_or_else(|| unmarked("SHA-256 failed".into()))?,
+        folder: ident_text(folder),
+        spent_ms: (s.now_ms)(),
+        owner_pid: Some(std::process::id()),
+        owner_started: cli_runs::own_start(),
+        marker_begun: false,
+        done: false,
+    };
+    plans.write(&spent_name(&job.id), &serde_json::to_vec_pretty(&rec).unwrap_or_default(), true).map_err(|e| unmarked(at_words(&e)))
+}
+
+/// A take-over that did not claim the folder after all gives the yes back.
+fn unspend_yes(job: &Job, s: &Services) {
+    if let Ok(Some(plans)) = plans_folder(s, false) {
+        let _ = guard::delete_at(plans.held(), OsStr::new(&spent_name(&job.id)));
+    }
+}
+
+/// The backup folder as a plan finds it: opened as itself when it is there (`dh`), else the
+/// nearest folder above it that is (`near`, for its volume, free space and place), its marker when
+/// it is this job's, and how a run stands to it.
+struct DestLook {
+    dh: Option<H>,
+    near: Option<H>,
+    marker: Option<Marker>,
+    first: First,
+}
+
+/// The backup folder looked at for a plan (F20): this job's, a folder the tray's first run claims
+/// (not there, empty, an older build's marker of this job, or Use this folder anyway saved in the
+/// job), or refused as the reader refused it: another job's or an unmarked folder with files
+/// without that yes, a linked store, a drive or share not there.
+fn look_destination(job: &Job, dst: &Checked, adopt: bool) -> Result<DestLook, Failure> {
+    match open_folder(dst) {
+        Ok(dh) => {
+            let (marker, first) = match read_mark(&dh, &job.id) {
+                Mark::Ours(m) if m.adopted => (Some(m), First::No),
+                Mark::Ours(m) => (Some(m), First::Older),
+                Mark::Foreign(m) if adopt => (None, First::TakeOver { owner: m.job }),
+                Mark::None { empty: true } => (None, First::Empty),
+                Mark::None { empty: false } if adopt => (None, First::TakeOver { owner: "unknown".into() }),
+                // Ticked in the job, but used up by a command-line take-over of this job as saved.
+                Mark::Foreign(_) | Mark::None { empty: false } if job.adopt => {
+                    return Err(Failure::refused("The job's backup folder is not this job's, and the person's Use this folder anyway was used up by an earlier take-over of this job (save the job again in the window to give a new one), so it was not read as this job's.", "yes_used").with_path(&job.dest));
+                }
+                _ => return open_destination(job, dst).map(|(dh, m)| DestLook { dh: Some(dh), near: None, marker: Some(m), first: First::No }),
+            };
+            Ok(DestLook { dh: Some(dh), near: None, marker, first })
+        }
+        Err(Reach::Missing(_)) => {
+            let mut up = dst.parent();
+            while let Some(c) = up {
+                match open_folder(&c) {
+                    Ok(h) => return Ok(DestLook { dh: None, near: Some(h), marker: None, first: First::Missing }),
+                    Err(Reach::Missing(_)) => up = c.parent(),
+                    Err(r) => return Err(reach_refused("destination", r, &job.dest)),
+                }
+            }
+            Err(reach_refused("destination", Reach::NotConnected("no folder of it is there".into()), &job.dest))
+        }
+        Err(r) => Err(reach_refused("destination", r, &job.dest)),
+    }
+}
+
+/// A folder's identity: its volume serial and file id; where the file system (a share's server,
+/// FAT's root) gives none, its place as Windows says it is (`final_path`, lower case) stands for it
+/// (volume serial 0, which no real id has), so a folder replaced by another of that name and place
+/// is not told apart there: the server's own limit, said in help.
+fn folder_key(h: &H) -> Option<FileId> {
+    if let Some(id) = h.id() {
+        return Some(id);
+    }
+    let p = h.final_path()?;
+    let fnv = |seed: u64| p.iter().fold(seed, |a, &c| (a ^ u64::from(lower(c))).wrapping_mul(0x0100_0000_01b3));
+    let mut f = [0u8; 16];
+    f[..8].copy_from_slice(&fnv(0xcbf2_9ce4_8422_2325).to_le_bytes());
+    f[8..].copy_from_slice(&fnv(0x8422_2325_cbf2_9ce4).to_le_bytes());
+    Some((0, f))
 }
 
 // ---------- shared pieces of the documents ----------
@@ -2347,7 +2626,13 @@ struct Built {
     dst_id: Option<FileId>,
     serial: Option<u32>,
     free: Option<u64>,
-    marker: Marker,
+    /// The destination's marker when it is this job's (an older build's too); None on a first run
+    /// that writes it.
+    marker: Option<Marker>,
+    /// How a run stands to the destination: its own, or the tray's first run into it.
+    first: First,
+    /// The entry cap the plan listed with (run lists with the same).
+    entries: u64,
     p: Plan,
     spared: Vec<String>,
     /// Source files Windows keeps encrypted (EFS): left out, for the tray's own run to copy.
@@ -2382,7 +2667,11 @@ impl Built {
 /// (no link followed, no handle held between listings) within `max` and the entry cap, the
 /// engine's own planner on top (`plan::plan`), kept.txt read through the destination's handle and
 /// spared as the run spares it (`run::spare`). A refusal is the error; a walk cut short is not.
-fn build(text: &str, max: Duration, s: &Services) -> Result<Built, Failure> {
+/// A destination the tray's first run claims is planned as that run plans it (`run::run`: the
+/// folder as it is, an older build's leftovers, what a taken-over folder holds kept); `as_first`
+/// is run's second plan, made after its first run claimed the folder: planned as the plan's first
+/// run was (the folder must now be this job's, adopted).
+fn build(text: &str, max: Duration, entries: u64, s: &Services, as_first: Option<&First>) -> Result<Built, Failure> {
     let (job, jobs) = pick(text, s)?;
     let st = read_state(&job, s);
     let h = read_history(&job, s);
@@ -2390,44 +2679,69 @@ fn build(text: &str, max: Duration, s: &Services) -> Result<Built, Failure> {
     let ends = check_ends(&job, &jobs, s)?;
     let (src_c, dst_c) = ends.places_ok;
     // The destination: its marker, identity, place, serial, free space and kept.txt, from one
-    // handle closed right after.
-    let (dh, marker) = open_destination(&job, &dst_c)?;
-    let (dst_id, dst_key, serial, free) = (dh.id(), place_key(&dh), dh.volume_serial(), free_bytes(&dh));
-    // kept.txt, as the dry run reads it (`run::read_kept`): what a taken-over folder held stays.
-    let kept: Vec<String> = match open_in(&dh, &wide(crate::plan::STORE_DIR), false) {
-        Ok(store) => match read_in(&store, "kept.txt", KEPT_CAP) {
-            Read::Bytes(b) => match String::from_utf8(b) {
-                Ok(t) => t.lines().filter(|l| !l.is_empty()).map(str::to_string).collect(),
-                Err(_) => return Err(Failure::refused("The backup's list of files that were in its folder before (kept.txt) is not text, so it was not planned.", "unreadable").with_path(&crate::run::kept_path(&job.dest))),
-            },
-            Read::Missing => Vec::new(),
-            Read::Link => return Err(linked_store_failure(&job)),
-            Read::TooBig => return Err(Failure::refused("The backup's list of files that were in its folder before (kept.txt) is larger than the command line reads, so it was not planned.", "too_big").with_path(&crate::run::kept_path(&job.dest))),
-            Read::Failed(w) => return Err(Failure::refused("The backup's list of files that were in its folder before (kept.txt) could not be read, so it was not planned.", "unreadable").with_path(&crate::run::kept_path(&job.dest)).with_detail(w)),
-        },
-        Err(e) => return Err(Failure::refused("The job's backup folder could not be read to find its marker, so nothing was read.", "unreadable").with_path(&job.dest).with_detail(core::os_words(&e))),
+    // handle closed right after (or the nearest folder above it, for a folder not made yet).
+    let look = look_destination(&job, &dst_c, adopt_stands(&job, s))?;
+    let first = match as_first {
+        Some(f) if *f != First::No => {
+            if look.first != First::No {
+                return Err(Failure::new("changed", "The job's backup folder is not as the plan's first run left it, so nothing more was done.").with_state("side_changed").with_path(&job.dest));
+            }
+            f.clone()
+        }
+        _ => look.first.clone(),
     };
-    drop(dh);
+    let measured = look.dh.as_ref().or(look.near.as_ref());
+    let (dst_id, dst_key, serial, free) = (look.dh.as_ref().and_then(folder_key), measured.and_then(place_key), measured.and_then(H::volume_serial), measured.and_then(free_bytes));
+    // kept.txt, as the dry run reads it (`run::read_kept`): what a taken-over folder held stays.
+    let kept_file = |dh: &H| -> Result<Vec<String>, Failure> {
+        match open_in(dh, &wide(crate::plan::STORE_DIR), false) {
+            Ok(store) => match read_in(&store, "kept.txt", KEPT_CAP) {
+                Read::Bytes(b) => match String::from_utf8(b) {
+                    Ok(t) => Ok(t.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()),
+                    Err(_) => Err(Failure::refused("The backup's list of files that were in its folder before (kept.txt) is not text, so it was not planned.", "unreadable").with_path(&crate::run::kept_path(&job.dest))),
+                },
+                Read::Missing => Ok(Vec::new()),
+                Read::Link => Err(linked_store_failure(&job)),
+                Read::TooBig => Err(Failure::refused("The backup's list of files that were in its folder before (kept.txt) is larger than the command line reads, so it was not planned.", "too_big").with_path(&crate::run::kept_path(&job.dest))),
+                Read::Failed(w) => Err(Failure::refused("The backup's list of files that were in its folder before (kept.txt) could not be read, so it was not planned.", "unreadable").with_path(&crate::run::kept_path(&job.dest)).with_detail(w)),
+            },
+            // A folder with no store yet (a first run into it): nothing kept.
+            Err(e) if missing(&e) && look.first != First::No => Ok(Vec::new()),
+            Err(e) => Err(Failure::refused("The job's backup folder could not be read to find its marker, so nothing was read.", "unreadable").with_path(&job.dest).with_detail(core::os_words(&e))),
+        }
+    };
+    let kept: Vec<String> = match &look.dh {
+        Some(dh) => kept_file(dh)?,
+        None => Vec::new(),
+    };
+    let marker = look.marker.clone();
+    drop(look);
     let sh = open_folder(&src_c).map_err(|r| reach_refused("source", r, &job.source))?;
-    let (src_id, src_key) = (sh.id(), place_key(&sh));
+    let (src_id, src_key) = (folder_key(&sh), place_key(&sh));
     drop(sh);
     // The run's own check (`job::overlap`) compares where the two folders really are, not their
-    // spellings: so does this, on the two folders as opened.
+    // spellings: so does this, on the two folders as opened. A backup folder not made yet is
+    // judged by the nearest folder above it that is there (inside the source, or the source).
     let overlap = match (&src_key, &dst_key) {
+        (Some(a), Some(b)) if first == First::Missing && dst_id.is_none() => key_under(b, a),
         (Some(a), Some(b)) => key_under(a, b) || key_under(b, a),
         _ => true,
     };
     if overlap || src_id.is_some() && src_id == dst_id {
         return Err(Failure::refused("The job's backup folder and the folder it backs up overlap (or where they are could not be told), so it was not planned.", "overlap").with_path(&job.dest));
     }
-    let budget = Arc::new(Budget::new(s.max_override.unwrap_or(max), s.entry_cap));
+    let cap = if entries == ENTRY_CAP { s.entry_cap } else { entries };
+    let budget = Arc::new(Budget::new(s.max_override.unwrap_or(max), cap));
     let ex = Exclusions::new(&job.exclusions);
     let token = crate::plan::temp_token(&job.id);
-    // As the dry run takes it for a destination that is this job's: an older build's marker
-    // (not yet `adopted`) makes this the run that adopts it (R3-BK-1).
-    let opt = crate::plan::Options { mode: job.mode, exclusions: &ex, hour_tolerance: job.hour_tolerance, token: &token, legacy_temps: !marker.adopted, list_theirs: false };
+    // As the tray's run takes it: the run that claims the destination, or adopts an older build's
+    // marker, treats that build's untokenized temps as leftovers (R3-BK-1); one that takes a
+    // folder over lists what is in it (FS3); a folder not made yet is not listed.
+    let adopting = matches!(first, First::TakeOver { .. });
+    let dst_exists = !(first == First::Missing && dst_id.is_none());
+    let opt = crate::plan::Options { mode: job.mode, exclusions: &ex, hour_tolerance: job.hour_tolerance, token: &token, legacy_temps: first != First::No, list_theirs: adopting };
     let (src_tree, dst_tree) = (Tree::source(src_c.clone(), src_id, budget.clone()), Tree::new(dst_c.clone(), dst_id, budget.clone()));
-    let mut p = crate::plan::plan(&src_tree, &dst_tree, true, &opt);
+    let mut p = crate::plan::plan(&src_tree, &dst_tree, dst_exists, &opt);
     if src_tree.changed() || dst_tree.changed() {
         let which = if src_tree.changed() { &job.source } else { &job.dest };
         return Err(Failure::new("changed", "A folder of the job was replaced by another while it was compared, so no plan is given.").with_path(which));
@@ -2453,32 +2767,22 @@ fn build(text: &str, max: Duration, s: &Services) -> Result<Built, Failure> {
         return Err(Failure::refused("The backup's list of files that were in its folder before (kept.txt) holds a line that is not a path inside the backup, so it was not planned.", "kept_list_bad").with_path(&crate::run::kept_path(&job.dest)).with_value(OsStr::new(bad)));
     }
     let mut seen = std::collections::HashSet::new();
-    let kept: Vec<String> = kept.into_iter().filter(|l| !matches!(ent_at(&dst_c, dst_id, l), Ok(None))).filter(|l| seen.insert(fold(l))).collect();
-    let spared = crate::run::spare(&mut p, &kept);
-    Ok(Built { job, st, job_state, src_c, dst_c, src_id, dst_id, serial, free, marker, p, spared, encrypted, kept, notes, budget })
-}
-
-/// The command line's own stop beside the job's safety limit (the command line never empties a
-/// backup; the window can), and its reason: `emptied` (a source with no file while the backup would
-/// lose files), `every_file` (every file of the backup would go to old versions), `more_than_half`
-/// (with the job's own limit off, more than half of the backup's files would).
-fn command_line_stop(b: &Built) -> Option<&'static str> {
-    let p = &b.p;
-    let off = b.job.safety.max_files == 0 && b.job.safety.max_percent == 0;
-    if p.source_files == 0 && p.removed_files > 0 {
-        Some("emptied")
-    } else if p.dest_files > 0 && p.removed_files >= p.dest_files {
-        Some("every_file")
-    } else if off && p.removed_files * 2 > p.dest_files {
-        Some("more_than_half")
-    } else {
-        None
+    let mut kept: Vec<String> = kept.into_iter().filter(|l| !matches!(ent_at(&dst_c, dst_id, l), Ok(None))).filter(|l| seen.insert(fold(l))).collect();
+    // A folder taken over (FS3): what is in it now goes on the record too, as the tray's
+    // adopting run records it (`run::was_there`), before anything is spared.
+    if adopting {
+        kept.extend(crate::run::was_there(&p).into_iter().filter(|l| seen.insert(fold(l))));
     }
+    let spared = crate::run::spare(&mut p, &kept);
+    Ok(Built { job, st, job_state, src_c, dst_c, src_id, dst_id, serial, free, marker, first, entries, p, spared, encrypted, kept, notes, budget })
 }
 
 /// Why a plan is not ready (`not_ready_values`), every rule `run` judges again; the binding's own
-/// (`unreadable_row`) is added by the caller.
-fn not_ready_words(b: &Built) -> Vec<&'static str> {
+/// (`unreadable_row`) is added by the caller. The job's own safety limit holds as the tray's run
+/// judges it (`plan::check`; a limit switched off never holds), unless the plan carries the
+/// window's Run anyway (`run_anyway`). A paused job, a first run and a folder on a share are no
+/// reason: the person's saved job decides, as in the tray.
+fn not_ready_words(b: &Built, run_anyway: bool) -> Vec<&'static str> {
     let complete = b.complete();
     let (hold, _, _) = b.verdict();
     let mut w = Vec::new();
@@ -2488,25 +2792,8 @@ fn not_ready_words(b: &Built) -> Vec<&'static str> {
     if complete && b.p.is_empty() {
         w.push("nothing_to_do");
     }
-    // The engine's own safety limit; and on the command line's route, whatever the job's limit
-    // says, a source with no file while the backup would lose files (a backup of nothing), and,
-    // when the job's limit is off, a run that would remove more than half of the backup's files:
-    // the command line never empties a backup (the window can).
-    if complete && (hold || command_line_stop(b).is_some()) {
+    if complete && hold && !run_anyway {
         w.push("safety_stop");
-    }
-    // A state that cannot be read may say the job is paused: never taken for "not paused".
-    if b.st.state().is_none_or(|x| x.paused) {
-        w.push("paused");
-    }
-    if b.job.adopt {
-        w.push("use_anyway_pending");
-    }
-    if !b.marker.adopted {
-        w.push("older_marker");
-    }
-    if on_share(&b.job.source) || on_share(&b.job.dest) {
-        w.push("share");
     }
     if b.free.is_none_or(|f| f < b.p.copy_bytes) {
         w.push("no_space");
@@ -2514,9 +2801,9 @@ fn not_ready_words(b: &Built) -> Vec<&'static str> {
     w
 }
 
-fn plan_cmd(text: &str, max: Duration, s: &Services, call: &Call) -> Outcome<J> {
+fn plan_cmd(text: &str, max: Duration, entries: u64, run_anyway: bool, s: &Services, call: &Call) -> Outcome<J> {
     let t0 = Instant::now();
-    let b = match build(text, max, s) {
+    let b = match build(text, max, entries, s, None) {
         Ok(b) => b,
         Err(f) => return Outcome::fail(f),
     };
@@ -2551,16 +2838,19 @@ fn plan_cmd(text: &str, max: Duration, s: &Services, call: &Call) -> Outcome<J> 
             o
         })
         .collect();
+    // Run anyway given with the plan, where the job's limit would hold it: bound to exactly what
+    // this plan removes and replaces (the window's `Allowance`, from the held run's numbers).
+    let allowed = (complete && hold && run_anyway).then_some(crate::job::Allowance { remove, replace });
     // Ready, bound and saved; or why not. A plan that is not complete is never bound (its rows
     // are not the whole run).
-    let mut words = not_ready_words(&b);
+    let mut words = not_ready_words(&b, run_anyway);
     let mut saved: Option<(String, i64)> = None;
     let mut not_saved: Option<Failure> = None;
     if words.is_empty() {
         match bind(&b) {
             Err(f) => return Outcome::fail(f),
             Ok(bound) if bound.unreadable => words.push("unreadable_row"),
-            Ok(bound) => match save_plan(&b, &bound, s) {
+            Ok(bound) => match save_plan(&b, &bound, allowed, s) {
                 Ok(x) => saved = Some(x),
                 Err(f) => not_saved = Some(f),
             },
@@ -2590,6 +2880,9 @@ fn plan_cmd(text: &str, max: Duration, s: &Services, call: &Call) -> Outcome<J> 
     if !b.encrypted.is_empty() {
         summary.push_str(&format!(" {} Windows keeps encrypted {} left for VibeBackup's own run to copy.", files_word(b.encrypted.len() as u64), if b.encrypted.len() == 1 { "is" } else { "are" }));
     }
+    if b.first != First::No {
+        summary.push_str(" It is the job's first run into its backup folder (first_run says how).");
+    }
     match &saved {
         Some((id, _)) => summary.push_str(&format!(" Ready: run {id} carries it out.")),
         None if !words.is_empty() && complete && !p.is_empty() => summary.push_str(" It is not ready to run from the command line (not_ready says why)."),
@@ -2611,6 +2904,7 @@ fn plan_cmd(text: &str, max: Duration, s: &Services, call: &Call) -> Outcome<J> 
             ("paused", J::from(st_ref.as_ref().map(|x| x.paused))),
             ("running", J::Null),
             ("running_state", J::from("not_told")),
+            ("first_run", J::from(b.first.word())),
             ("source", obj! { "path" => J::from(b.src_c.shown().to_string_lossy().into_owned()), "on_share" => on_share(&job.source) }),
             (
                 "destination",
@@ -2619,7 +2913,7 @@ fn plan_cmd(text: &str, max: Duration, s: &Services, call: &Call) -> Outcome<J> 
                     "on_share" => on_share(&job.dest),
                     "volume_serial" => b.serial.map(|v| format!("{:04X}-{:04X}", v >> 16, v & 0xFFFF)),
                     "free_bytes" => b.free,
-                    "marker" => obj! { "created" => rfc(b.marker.created), "adopted" => b.marker.adopted },
+                    "marker" => b.marker.as_ref().filter(|_| b.first == First::No).map_or(J::Null, |m| obj! { "created" => rfc(m.created), "adopted" => m.adopted }),
                 },
             ),
             ("complete", J::from(complete)),
@@ -2635,8 +2929,7 @@ fn plan_cmd(text: &str, max: Duration, s: &Services, call: &Call) -> Outcome<J> 
                     "would_replace" => replace,
                     "run_anyway_pending" => allow.is_some(),
                     "run_anyway_covers" => covers,
-                    "command_line_stop" => complete.then(|| command_line_stop(&b).is_some()),
-                    "command_line_reason" => complete.then(|| command_line_stop(&b)).flatten(),
+                    "allowed" => allowed.map_or(J::Null, |a| obj! { "remove" => a.remove, "replace" => a.replace }),
                 },
             ),
             ("space", obj! { "free_bytes" => b.free, "bytes_to_copy" => p.copy_bytes, "fits" => b.free.map(|f| p.copy_bytes <= f) }),
@@ -2674,7 +2967,9 @@ fn plan_cmd(text: &str, max: Duration, s: &Services, call: &Call) -> Outcome<J> 
 /// A plan as `plan` saved it in VibeBackup's own plans folder. Nothing in it is trusted by `run`:
 /// the job is read from jobs.json again and must still be this one, the plan is made again and
 /// must be this one row for row (`digest`), every rule is judged again, and both folders must be
-/// the same folders on the same volume. It gives run nothing else.
+/// the same folders on the same volume. It gives run nothing else but the caller's own asks, each
+/// judged again: the entry cap to list with (within its bounds), and the Run anyway given with
+/// the plan (`allow`: run takes it only when the new plan's own numbers are exactly these).
 #[derive(Serialize, Deserialize)]
 struct PlanFile {
     app: String,
@@ -2689,6 +2984,13 @@ struct PlanFile {
     source: Option<String>,
     dest: Option<String>,
     dest_serial: Option<u32>,
+    /// The plan's first run into the backup folder (`First::word`), null for an ordinary run: run
+    /// finds the folder so again before it claims it.
+    first: Option<String>,
+    /// `--entries`.
+    entries: u64,
+    /// `--run-anyway`'s allowance, when the job's limit would hold the run.
+    allow: Option<crate::job::Allowance>,
     rows_total: u64,
     /// SHA-256 (hex) over the plan's header line and every row's line (`bind`).
     digest: String,
@@ -2696,7 +2998,7 @@ struct PlanFile {
     rows: Vec<String>,
 }
 
-const PLAN_FORMAT: u32 = 1;
+const PLAN_FORMAT: u32 = 2;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -2875,7 +3177,7 @@ fn header_line(b: &Built) -> String {
         crate::plan::Mode::Mirror => "mirror",
         crate::plan::Mode::Copy => "copy",
     };
-    serde_json::json!([mode, b.job.hour_tolerance, b.marker.adopted, p.source_files, p.source_bytes, p.dest_files, p.new_files, p.changed_files, p.copy_bytes, p.removed_files, p.removed_dirs, p.new_dirs, p.renames, problems, skipped, spared, p.ops.len()]).to_string()
+    serde_json::json!([mode, b.job.hour_tolerance, b.first.word(), p.source_files, p.source_bytes, p.dest_files, p.new_files, p.changed_files, p.copy_bytes, p.removed_files, p.removed_dirs, p.new_dirs, p.renames, problems, skipped, spared, p.ops.len()]).to_string()
 }
 
 /// What binds a plan: the digest of its header and all its rows, each row's key and line (in the
@@ -2910,7 +3212,8 @@ fn bind(b: &Built) -> Result<Bound, Failure> {
             }
         };
         let s = look(&b.src_c, b.src_id, s_rel)?;
-        let t = look(&b.dst_c, b.dst_id, d_rel)?;
+        // A backup folder not made yet (a first run makes it) holds nothing to look at.
+        let t = if b.dst_id.is_none() && b.first == First::Missing { serde_json::Value::Null } else { look(&b.dst_c, b.dst_id, d_rel)? };
         let line = op_line(o, &s, &t);
         ok &= d.add(line.as_bytes()) && d.add(b"\n");
         rows.push((op_key(o), line));
@@ -2958,7 +3261,7 @@ fn prune_plans(plans: &guard::OwnFolder, now_ms: i64) {
 
 /// A ready plan saved: its id and when run stops taking it (unix seconds). Written new, never
 /// replacing (`OwnFolder::write`: a temporary file by the held folder's handle, renamed by it).
-fn save_plan(b: &Built, bound: &Bound, s: &Services) -> Result<(String, i64), Failure> {
+fn save_plan(b: &Built, bound: &Bound, allow: Option<crate::job::Allowance>, s: &Services) -> Result<(String, i64), Failure> {
     let unsaved = |d: String| Failure::new("io", "The plan could not be saved, so it has no plan_id; nothing was changed.").with_state("not_saved").with_detail(d);
     let plans = plans_folder(s, true).map_err(|f| unsaved(f.message.clone()))?.ok_or_else(|| unsaved("no plans folder".into()))?;
     let now = (s.now_ms)();
@@ -2977,6 +3280,9 @@ fn save_plan(b: &Built, bound: &Bound, s: &Services) -> Result<(String, i64), Fa
             source: ident_text(b.src_id),
             dest: ident_text(b.dst_id),
             dest_serial: b.serial,
+            first: b.first.word().map(str::to_string),
+            entries: b.entries,
+            allow,
             rows_total: bound.rows.len() as u64,
             digest: bound.digest.clone(),
             rows: rows.clone(),
@@ -3010,7 +3316,15 @@ fn load_plan(plans: &guard::OwnFolder, id: &str, s: &Services) -> Result<PlanFil
     };
     let damaged = || Failure::refused("That plan is damaged, changed by hand or made by another VibeBackup build, so nothing was backed up; make a new plan.", "plan_damaged");
     let pf: PlanFile = serde_json::from_slice(&bytes).map_err(|_| damaged())?;
-    let sound = pf.app == APP.name && pf.format == PLAN_FORMAT && pf.version == crate::VERSION && pf.id == id && crate::job::id_ok(&pf.job.id) && pf.digest.len() == 64 && pf.rows.len() as u64 <= pf.rows_total;
+    let sound = pf.app == APP.name
+        && pf.format == PLAN_FORMAT
+        && pf.version == crate::VERSION
+        && pf.id == id
+        && crate::job::id_ok(&pf.job.id)
+        && pf.digest.len() == 64
+        && pf.rows.len() as u64 <= pf.rows_total
+        && (1000..=ENTRY_CAP_MAX).contains(&pf.entries)
+        && pf.first.as_deref().is_none_or(|w| FIRST_RUN_VALUES.contains(&w));
     if !sound {
         return Err(damaged());
     }
@@ -3397,7 +3711,7 @@ fn versions_cmd(text: &str, find: Option<&str>, max: Duration, s: &Services, cal
     };
     // Proven this job's by its marker; its identity kept, its handle closed at once.
     let id = match open_destination(&job, &dst_c) {
-        Ok((dh, _)) => dh.id(),
+        Ok((dh, _)) => folder_key(&dh),
         Err(f) => return Outcome::fail(f),
     };
     let budget = Budget::new(s.max_override.unwrap_or(max), s.entry_cap);
@@ -3688,6 +4002,12 @@ fn split_rel(rel: &str) -> (Vec<&str>, &str) {
 /// `dir` (`NtSetInformationFile` FileRenameInformation with the folder as `RootDirectory`: never by
 /// path), never over anything (AlreadyExists).
 fn rename_into(entry: &H, dir: HANDLE, name: &str) -> std::io::Result<()> {
+    rename_with(entry, dir, name, false)
+}
+
+/// `rename_into`, replacing a FILE of that name when `replace` (ReplaceIfExists: a folder there is
+/// never replaced; a link there is replaced itself, its target never touched).
+fn rename_with(entry: &H, dir: HANDLE, name: &str, replace: bool) -> std::io::Result<()> {
     use windows_sys::Wdk::Storage::FileSystem::{FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile};
     use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -3698,7 +4018,7 @@ fn rename_into(entry: &H, dir: HANDLE, name: &str) -> std::io::Result<()> {
     let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFORMATION;
     // SAFETY: an 8-byte aligned buffer large enough for the header and the name with its NUL.
     unsafe {
-        (*info).Anonymous.Flags = 0;
+        (*info).Anonymous.Flags = u32::from(replace);
         (*info).RootDirectory = dir;
         (*info).FileNameLength = (n.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(n.as_ptr(), std::ptr::addr_of_mut!((*info).FileName) as *mut u16, n.len());
@@ -3869,6 +4189,8 @@ struct HandleOps {
     gone: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Copies whose extended attributes could not be carried (done, said: `ea_not_copied`).
     ea_lost: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// This run claimed the backup folder (a first run): `StepOps::adopts`.
+    adopts: bool,
 }
 
 fn at_io(e: AtError) -> std::io::Error {
@@ -3926,7 +4248,9 @@ impl HandleOps {
             }
             Err(e) => return Err(e),
         };
+        // Its identity; where the file system gives none (some shares), its kind, size and time.
         let id = entry.id();
+        let facts = (entry.attributes().map(|(a, _)| a & (ATTR_DIRECTORY | ATTR_REPARSE)), entry.size_and_time());
         let mut where_: Vec<&str> = vec!["versions", run_id];
         where_.extend(parents.iter().copied());
         let target = dir_at(self.store.0, &where_, true)?;
@@ -3941,8 +4265,13 @@ impl HandleOps {
         };
         drop(entry);
         // Kept: found where it was put, the very entry.
+        let same = |h: &H| match (id, h.id()) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => facts.0.is_some() && facts.1.is_some() && (h.attributes().map(|(a, _)| a & (ATTR_DIRECTORY | ATTR_REPARSE)), h.size_and_time()) == facts,
+            _ => false,
+        };
         match open_look(&target, &wide(&put)) {
-            Ok(h) if h.id().is_some() && h.id() == id => Ok((target, put)),
+            Ok(h) if same(&h) => Ok((target, put)),
             _ => Err(std::io::Error::other(NOT_KEPT)),
         }
     }
@@ -4186,6 +4515,10 @@ impl crate::run::StepOps for HandleOps {
         self.data.write("runs.jsonl", &crate::history::with_record(&old, rec), true).map_err(at_io)
     }
 
+    fn adopts(&self) -> bool {
+        self.adopts
+    }
+
     fn list_file(&self, run_id: &str) -> Option<std::fs::File> {
         crate::time::parse_run_id(run_id)?;
         let _ = guard::create_dir_at(self.data.held(), OsStr::new("runs"));
@@ -4275,6 +4608,8 @@ struct RunMark {
     error_code: Option<String>,
     error_state: Option<String>,
     began: Option<String>,
+    /// A first run's claim: the steps it took on the backup folder (`claim_step_values`).
+    claim_steps: Vec<String>,
 }
 
 /// The plan's claim while one run uses it: the plan's lock (`<id>.lock`, held with no sharing,
@@ -4332,9 +4667,11 @@ fn take_claim(plans: guard::OwnFolder, id: &str, job: &Job) -> Result<Claim, Fai
     let fresh = match read_run_mark(&plans, id) {
         None => true,
         Some(m) if m.state == "refused" || m.state == "claimed" => false,
-        Some(m) if m.state == "started" || m.state == "interrupted" => {
+        Some(m) if m.state == "claiming" && !m.claim_steps.is_empty() => return Err(Failure::refused("This plan's first run claimed part of the backup folder and stopped (history lists the steps), and a plan is run once, so nothing was backed up; make a new plan.", "claim_unfinished")),
+        Some(m) if m.state == "started" || m.state == "interrupted" || m.state == "claiming" => {
             return Err(Failure::refused("This plan's run was interrupted (its process ended; history says whether its run had begun, maybe not at all), and a plan is run once, so nothing was backed up; make a new plan.", "interrupted"));
         }
+        Some(m) if m.state == "claim_unfinished" => return Err(Failure::refused("This plan's first run claimed part of the backup folder and stopped (history lists the steps), and a plan is run once, so nothing was backed up; make a new plan.", "claim_unfinished")),
         Some(_) => return Err(Failure::refused("This plan was run already (a plan is run once, history has its record), so nothing was backed up; make a new plan.", "done")),
     };
     let c = Claim { _lock: plan_lock, plans, id: id.to_string(), keep: false };
@@ -4369,10 +4706,6 @@ fn same_job(now: &Job, then: &Job) -> bool {
     now.id == then.id && now.source == then.source && now.dest == then.dest && now.mode == then.mode && now.exclusions == then.exclusions && now.keep_days == then.keep_days && now.safety == then.safety && now.hour_tolerance == then.hour_tolerance && now.adopt == then.adopt
 }
 
-fn needs_window(why: &[&str]) -> Failure {
-    Failure::refused("This needs the person's yes or choice in VibeBackup's window or tray (error.items says why), so nothing was done.", "needs_window").with_items(why.iter().map(|w| J::from(*w)).collect())
-}
-
 const FILE_LIST_DIRECTORY: u32 = 0x0001;
 const FILE_READ_DATA: u32 = 0x0001;
 const FILE_TRAVERSE: u32 = 0x0020;
@@ -4404,17 +4737,16 @@ fn raw_facts(raw: HANDLE) -> (Option<(u32, u32)>, Option<FileId>) {
     r
 }
 
-fn file_facts(f: &std::fs::File) -> (Option<(u32, u32)>, Option<FileId>) {
-    use std::os::windows::io::AsRawHandle;
-    raw_facts(f.as_raw_handle() as HANDLE)
-}
-
-/// A held handle's identity when it is a plain folder (no reparse point).
+/// A held handle's identity when it is a plain folder (no reparse point): `folder_key`.
 fn folder_ident(f: &std::fs::File) -> Option<FileId> {
-    match file_facts(f) {
-        (Some((a, _)), id) if a & ATTR_DIRECTORY != 0 && a & ATTR_REPARSE == 0 => id,
+    use std::os::windows::io::AsRawHandle;
+    let h = H(f.as_raw_handle() as HANDLE);
+    let r = match h.attributes() {
+        Some((a, _)) if a & ATTR_DIRECTORY != 0 && a & ATTR_REPARSE == 0 => folder_key(&h),
         _ => None,
-    }
+    };
+    std::mem::forget(h); // the File's handle: closed by the File
+    r
 }
 
 /// A run's folder by the path the engine opens (the last part looked at as itself): still the held
@@ -4452,19 +4784,19 @@ impl Holds {
     }
 }
 
-/// A job's folder walked from its drive down by the guard (no link of any kind followed, a share
-/// refused: `network`, which is the window's this round), its last folder held by the walk; and its
-/// identity as the walk's handle says, and as the engine will open it (by its saved path:
-/// `copy::identity`): one folder, or `side_changed`.
+/// A job's folder on this PC's own disks walked from its drive down by the guard (no link of any
+/// kind followed; a drive the guard finds is a network drive after all, though Windows said
+/// otherwise, `network`), its last folder held by the walk; and its identity as the walk's handle
+/// says, and as the engine will open it (by its saved path: `copy::identity`): one folder, or
+/// `side_changed`.
 fn walk_end(which: &str, c: &Checked, saved: &Path) -> Result<(guard::Walked, FileId), Failure> {
     let walked = match guard::walk(c, guard::WalkRules::default()) {
         Ok(w) if w.is_folder() => w,
         Ok(_) | Err(guard::WalkRefusal::NotAFolder) => return Err(Failure::refused(format!("The job's {which} is a file, not a folder, so nothing was done."), "not_a_folder").with_path(saved)),
         Err(guard::WalkRefusal::Link) => return Err(Failure::refused(format!("A folder on the way to the job's {which} is a link (a symbolic link or junction), which the command line never follows, so nothing was done."), "link_in_path").with_path(saved)),
-        Err(guard::WalkRefusal::Network) => return Err(needs_window(&["share"])),
         Err(guard::WalkRefusal::Missing { at: 0 }) => return Err(Failure::refused(format!("The drive of the job's {which} is not there now, so nothing was done."), "not_connected").with_path(saved)),
         Err(guard::WalkRefusal::Missing { .. }) => {
-            let (word, sentence) = if which == "source" { ("no_source", "The job's source folder is not there (moved or deleted, or the drive is another), so nothing was done.") } else { ("no_destination", "The job's backup folder is not there: the first run into a new folder belongs to the window, so nothing was done.") };
+            let (word, sentence) = if which == "source" { ("no_source", "The job's source folder is not there (moved or deleted, or the drive is another), so nothing was done.") } else { ("no_destination", "The job's backup folder is not there (the plan's first run would have made it), so nothing was done.") };
             return Err(Failure::refused(sentence, word).with_path(saved));
         }
         Err(guard::WalkRefusal::Changed) => return Err(Failure::new("changed", format!("The job's {which} changed while it was looked at, so nothing was done.")).with_state("side_changed").with_path(saved)),
@@ -4480,28 +4812,62 @@ fn walk_end(which: &str, c: &Checked, saved: &Path) -> Result<(guard::Walked, Fi
     Ok((walked, held))
 }
 
-/// Both folders of the job walked and held for its run (`Holds`), the marker read again through its
+/// A job's folder held for its run (never deleting shared), by the route its place takes: on this
+/// PC's own disks walked from the drive down by the guard (`walk_end`: no link of any kind, the
+/// engine's own open by the saved path proved the same folder); on a mapped drive or the share a
+/// saved job names, opened step by step as itself from the share's root (`open_folder_as`, the
+/// reader's route: no link followed, a referral to another server refused), its identity the
+/// server's (`folder_key`) and the engine's open by the saved path proved the same folder.
+fn hold_end(which: &str, c: &Checked, saved: &Path) -> Result<(std::fs::File, FileId), Failure> {
+    let changed = || Failure::new("changed", format!("The job's {which} is not the folder its saved path leads to now, so nothing was done.")).with_state("side_changed").with_path(saved);
+    if on_share(saved) {
+        let h = open_folder_as(c, SHARE_NO_DELETE).map_err(|r| reach_refused(which, r, saved))?;
+        let ident = folder_key(&h).ok_or_else(changed)?;
+        let root = into_file(h);
+        if open_held(&crate::scan::long(saved), FILE_READ_ATTRIBUTES, SHARE_ALL).and_then(|f| folder_ident(&f)) != Some(ident) {
+            return Err(changed());
+        }
+        return Ok((root, ident));
+    }
+    // The walk's handle keeps every folder on the way where it is while the hold is opened.
+    let (w, ident) = walk_end(which, c, saved)?;
+    let root = open_held(w.as_path(), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, SHARE_NO_DELETE).ok_or_else(changed)?;
+    if folder_ident(&root) != Some(ident) {
+        return Err(changed());
+    }
+    drop(w);
+    Ok((root, ident))
+}
+
+/// `f`'s handle lent as an `H` for one call (it stays the File's to close).
+fn lent<T>(f: &std::fs::File, g: impl FnOnce(&H) -> T) -> T {
+    use std::os::windows::io::AsRawHandle;
+    let h = H(f.as_raw_handle() as HANDLE);
+    let r = g(&h);
+    std::mem::forget(h);
+    r
+}
+
+/// Both folders of the job held for its run (`Holds`), the store, the marker and one source entry
+/// opened as themselves relative to the held folders (never by path), the marker read through its
 /// held handle: this job's and adopted (F20), else nothing is done.
 fn hold_sides(job: &Job, src_c: &Checked, dst_c: &Checked) -> Result<Holds, Failure> {
-    let (sw, src_ident) = walk_end("source", src_c, &job.source)?;
-    let (dw, dst_ident) = walk_end("destination", dst_c, &job.dest)?;
-    let changed = |which: &str, p: &Path| Failure::new("changed", format!("The job's {which} is not the folder its saved path leads to now, so nothing was done.")).with_state("side_changed").with_path(p);
-    // Each walk's handle keeps every folder on the way where it is while the holds are opened.
-    let src_root = open_held(sw.as_path(), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, SHARE_NO_DELETE).ok_or_else(|| changed("source", &job.source))?;
-    if folder_ident(&src_root) != Some(src_ident) {
-        return Err(changed("source", &job.source));
-    }
-    let dst_root = open_held(dw.as_path(), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, SHARE_NO_DELETE).ok_or_else(|| changed("destination", &job.dest))?;
-    if folder_ident(&dst_root) != Some(dst_ident) {
-        return Err(changed("destination", &job.dest));
-    }
-    let store_path = dw.as_path().join(crate::plan::STORE_DIR);
-    let store = open_held(&store_path, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, SHARE_NO_DELETE).filter(|f| folder_ident(f).is_some()).ok_or_else(|| linked_store_failure(job))?;
-    let marker = open_held(&store_path.join("job.json"), FILE_READ_DATA | FILE_READ_ATTRIBUTES, 0x1).ok_or_else(|| Failure::refused("The job's backup folder has no marker of this job that can be held for the run, so nothing was done.", "no_marker").with_path(&job.dest))?;
-    match file_facts(&marker).0 {
+    use std::os::windows::io::AsRawHandle;
+    let (src_root, src_ident) = hold_end("source", src_c, &job.source)?;
+    let (dst_root, dst_ident) = hold_end("destination", dst_c, &job.dest)?;
+    let store = match nt_rel(dst_root.as_raw_handle() as HANDLE, &wide(crate::plan::STORE_DIR), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, SHARE_NO_DELETE, NT_OPEN, OPT_DIR | OPT_SYNC | OPT_AS_ITSELF) {
+        Ok((h, _)) if h.attributes().is_some_and(|(a, _)| a & ATTR_DIRECTORY != 0 && a & ATTR_REPARSE == 0) => h,
+        _ => return Err(linked_store_failure(job)),
+    };
+    let marker = match nt_rel(store.0, &wide("job.json"), FILE_READ_DATA | FILE_READ_ATTRIBUTES, 0x1, NT_OPEN, OPT_FILE | OPT_SYNC | OPT_AS_ITSELF) {
+        Ok((h, _)) => h,
+        Err(_) => return Err(Failure::refused("The job's backup folder has no marker of this job that can be held for the run, so nothing was done.", "no_marker").with_path(&job.dest)),
+    };
+    match marker.attributes() {
         Some((a, _)) if a & (ATTR_DIRECTORY | ATTR_REPARSE) == 0 => {}
         _ => return Err(linked_store_failure(job)),
     }
+    let marker = into_file(marker);
     let mut text = Vec::new();
     {
         use std::io::Read;
@@ -4509,21 +4875,23 @@ fn hold_sides(job: &Job, src_c: &Checked, dst_c: &Checked) -> Result<Holds, Fail
     }
     match std::str::from_utf8(&text).ok().and_then(|t| serde_json::from_str::<Marker>(t).ok()) {
         Some(m) if m.job == job.id && m.adopted => {}
-        Some(m) if m.job == job.id => return Err(needs_window(&["older_marker"])),
+        Some(m) if m.job == job.id => return Err(Failure::new("changed", "The job's backup folder's marker is not as the plan saw it (an older VibeBackup's), so nothing was done.").with_state("side_changed").with_path(&job.dest)),
         Some(_) => return Err(Failure::refused("The job's backup folder is another backup's destination, not this job's, so nothing was done.", "not_this_job").with_path(&job.dest)),
         None => return Err(Failure::refused("The job's backup folder has files but no marker of this job (another disk on the same letter, say), so nothing was done.", "no_marker").with_path(&job.dest)),
     }
     // One entry of the source, held so the source cannot be emptied (and so made a junction in
     // place) while the run lives: a plain file shared for reading and writing (the person can
-    // still save it), else a folder.
-    let entries = sw.folder().map(|h| guard::list_at(h, 256).map(|l| l.entries).unwrap_or_default()).unwrap_or_default();
+    // still save it), else a folder; listed through the held source, opened as itself from it.
+    let entries = lent(&src_root, |h| list_dir(h, 256)).unwrap_or_default();
+    let plain = |e: &&Entry| !e.link() && !e.dir() && e.kind() == Kind::File;
+    let folder = |e: &&Entry| e.dir() && !e.link() && !online_only(e.attrs);
     let mut src_entry = None;
-    for e in entries.iter().filter(|e| e.is_plain_file()).chain(entries.iter().filter(|e| e.is_folder() && !e.is_placeholder())) {
-        let access = if e.is_folder() { FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES } else { FILE_READ_DATA | FILE_READ_ATTRIBUTES };
-        if let Some(f) = open_held(&sw.as_path().join(&e.name), access, SHARE_NO_DELETE)
-            && matches!(file_facts(&f), (Some((a, _)), Some(id)) if a & ATTR_REPARSE == 0 && id.1 == e.id)
+    for e in entries.iter().filter(plain).chain(entries.iter().filter(folder)) {
+        let (access, kind) = if e.dir() { (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, OPT_DIR) } else { (FILE_READ_DATA | FILE_READ_ATTRIBUTES, OPT_FILE | OPT_NO_RECALL) };
+        if let Ok((h, _)) = nt_rel(src_root.as_raw_handle() as HANDLE, &e.name, access, SHARE_NO_DELETE, NT_OPEN, kind | OPT_SYNC | OPT_AS_ITSELF)
+            && h.attributes().is_some_and(|(a, _)| a & ATTR_REPARSE == 0)
         {
-            src_entry = Some(f);
+            src_entry = Some(into_file(h));
             break;
         }
     }
@@ -4535,10 +4903,9 @@ fn hold_sides(job: &Job, src_c: &Checked, dst_c: &Checked) -> Result<Holds, Fail
         _src_root: src_root,
         _src_entry: src_entry,
         _dst_root: dst_root,
-        _store: store,
+        _store: into_file(store),
         _marker: marker,
     };
-    drop((sw, dw));
     if !h.still() {
         return Err(Failure::new("changed", "A folder of the job is not the folder this run holds (its path leads elsewhere now), so nothing was done.").with_state("side_changed"));
     }
@@ -4573,6 +4940,131 @@ fn take_run_lock(data: &guard::OwnFolder) -> Result<guard::Lock, Failure> {
         Err(e @ AtError::Io(_)) => Err(Failure::new("io", "The job's run lock could not be taken, so nothing was done.").with_state("lock_failed").with_detail(at_words(&e))),
         Err(e) => Err(Failure::refused("Something VibeBackup did not make (a link, a folder or a hard link) is where the job's run lock goes, so nothing was done.", e.word())),
     }
+}
+
+/// A file written whole into a folder held open, by its handle: a temporary name of its own made
+/// new (no sharing), filled and flushed, then renamed to `name` by the folder's handle, replacing a
+/// file of that name (never a folder); the temporary file deleted on failure.
+fn write_over(folder: HANDLE, name: &str, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temp = restore_temp();
+    let (h, _) = nt_rel(folder, &wide(&temp), GENERIC_WRITE_ | DELETE_ | FILE_READ_ATTRIBUTES, 0, NT_CREATE, OPT_FILE | OPT_SYNC)?;
+    let r = (|| {
+        let mut f = std::mem::ManuallyDrop::new(borrowed_file(&h));
+        f.write_all(body)?;
+        f.flush()?;
+        f.sync_all()?;
+        rename_with(&h, folder, name, true)
+    })();
+    if r.is_err() {
+        let _ = delete_open(&h);
+    }
+    r
+}
+
+/// The tray's first run's claim on the backup folder (`run::run`'s Missing, Empty and adopting arms:
+/// `job::write_marker`, `job::mark_adopted`, `versions::keep_others`, `run::kept_for`), done by
+/// handle before the engine runs: each missing folder made as itself under the nearest one that is
+/// there (never through a link), `.vibebackup` made or opened as itself and hidden; on a take-over
+/// the kept list written first and another job's old versions set aside whole (named as
+/// `keep_others` names them, from the marker's owner cleaned the same way); then the marker (an
+/// older build's marked adopted, its job and time kept, its source down to the folder's name).
+/// A failure is `not_made` and nothing further is done; what was done stays, as the tray's own first
+/// run leaves it, and the next plan finds the folder as it is. Each step (`claim_step_values`) is
+/// handed to `before` BEFORE it is taken (the run's record writes it to the disk first, F17); a step
+/// `before` refuses is not taken.
+fn prepare_destination(job: &Job, dst: &Checked, b: &Built, now: i64, before: &mut dyn FnMut(&'static str) -> Result<(), Failure>) -> Result<(), Failure> {
+    let not_made = |what: &str, e: std::io::Error| Failure::refused(format!("The first run could not {what}, so nothing was backed up."), "not_made").with_path(&job.dest).with_detail(core::os_words(&e));
+    let plain_dir = |h: &H| h.attributes().is_some_and(|(a, _)| a & ATTR_DIRECTORY != 0 && a & ATTR_REPARSE == 0);
+    let dh = if b.first == First::Missing && b.dst_id.is_none() {
+        let mut names: Vec<OsString> = Vec::new();
+        let mut at = dst.clone();
+        let mut cur = loop {
+            match open_folder(&at) {
+                Ok(h) => break h,
+                Err(Reach::Missing(_)) => {
+                    let gone = || not_made("make the backup folder", std::io::Error::from_raw_os_error(3));
+                    names.push(at.as_path().file_name().ok_or_else(gone)?.to_os_string());
+                    at = at.parent().ok_or_else(gone)?;
+                }
+                Err(r) => return Err(reach_refused("destination", r, &job.dest)),
+            }
+        };
+        if !names.is_empty() {
+            before("made_folder")?;
+        }
+        for n in names.iter().rev() {
+            let w: Vec<u16> = n.encode_wide().collect();
+            let (h, _) = nt_rel(cur.0, &w, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, SHARE_ALL, NT_OPEN_IF, OPT_DIR | OPT_SYNC | OPT_AS_ITSELF).map_err(|e| not_made("make the backup folder", e))?;
+            if !plain_dir(&h) {
+                return Err(not_made("make the backup folder", in_way()));
+            }
+            cur = h;
+        }
+        cur
+    } else {
+        let h = open_folder(dst).map_err(|r| reach_refused("destination", r, &job.dest))?;
+        if folder_key(&h) != b.dst_id {
+            return Err(Failure::new("changed", "The job's backup folder is another folder than the plan's, so nothing was backed up; make a new plan.").with_state("side_changed").with_path(&job.dest));
+        }
+        h
+    };
+    if matches!(open_look(&dh, &wide(crate::plan::STORE_DIR)), Err(e) if missing(&e)) {
+        before("made_store")?;
+    }
+    let (store, _) = nt_rel(dh.0, &wide(crate::plan::STORE_DIR), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES_, SHARE_ALL, NT_OPEN_IF, OPT_DIR | OPT_SYNC | OPT_AS_ITSELF).map_err(|e| not_made("make the backup's own folder (.vibebackup)", e))?;
+    if !plain_dir(&store) {
+        return Err(linked_store_failure(job));
+    }
+    // The store is the app's, not the person's: hidden, as the engine's marker writer leaves it.
+    if let Some((a, _)) = store.attributes()
+        && a & ATTR_HIDDEN == 0
+    {
+        let _ = set_basic(&store, a | ATTR_HIDDEN, None);
+    }
+    let fresh = || Marker { job: job.id.clone(), source: crate::job::default_name(&job.source), created: now, adopted: true };
+    let marker = match &b.first {
+        First::TakeOver { owner } => {
+            // The record of what was in it first: it is there before anything is touched (FS3).
+            if b.kept.is_empty() {
+                if let Ok((k, _)) = nt_rel(store.0, &wide("kept.txt"), DELETE_ | FILE_READ_ATTRIBUTES, SHARE_ALL, NT_OPEN, OPT_FILE | OPT_SYNC | OPT_AS_ITSELF) {
+                    before("kept_list")?;
+                    let _ = delete_open(&k);
+                }
+            } else {
+                let mut body = b.kept.join("\n");
+                body.push('\n');
+                before("kept_list")?;
+                write_over(store.0, "kept.txt", body.as_bytes()).map_err(|e| not_made("write the list of what was in the folder before (kept.txt)", e))?;
+            }
+            match nt_rel(store.0, &wide("versions"), DELETE_ | FILE_READ_ATTRIBUTES, SHARE_ALL, NT_OPEN, OPT_SYNC | OPT_AS_ITSELF) {
+                Ok((v, _)) => {
+                    let o: String = owner.chars().take(64).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+                    let o = if o.is_empty() { "unknown".to_string() } else { o };
+                    before("others_set_aside")?;
+                    let mut n = 1u32;
+                    loop {
+                        let name = if n == 1 { format!("versions.{o}") } else { format!("versions.{o} ({n})") };
+                        match rename_into(&v, store.0, &name) {
+                            Ok(()) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => n += 1,
+                            Err(e) => return Err(not_made("set aside the old versions already in the folder", e)),
+                        }
+                    }
+                }
+                Err(e) if missing(&e) => {}
+                Err(e) => return Err(not_made("set aside the old versions already in the folder", e)),
+            }
+            fresh()
+        }
+        First::Older => match b.marker.clone() {
+            Some(m) => Marker { adopted: true, source: crate::job::default_name(Path::new(&m.source)), ..m },
+            None => fresh(),
+        },
+        _ => fresh(),
+    };
+    before("marker")?;
+    write_over(store.0, "job.json", &serde_json::to_vec_pretty(&marker).unwrap_or_default()).map_err(|e| not_made("write the job's marker", e))
 }
 
 /// The rows that differ between the saved plan's and the new plan's (by their lines; the saved
@@ -4649,87 +5141,141 @@ fn run_inner(q: &RunLine, s: &Services, hooks: &Hooks) -> Result<Outcome<J>, Fai
     let plans = plans_folder(s, false)?.ok_or_else(|| no_plan(&q.plan))?;
     let pf = load_plan(&plans, &q.plan, s)?;
     let mut taken = take_claim(plans, &q.plan, &pf.job)?;
-    // The job as saved now, by its id, still the plan's; paused, "Use this folder anyway" and a
-    // share are the person's (judged by what was saved: nothing is opened).
+    // The job as saved now, by its id, still the plan's (judged by what was saved: nothing is
+    // opened). A pause is no reason: a plan run is the window's play button, which runs a paused
+    // job once.
     let (job, _) = pick(&pf.job.id, s)?;
+    let job_changed = || Failure::new("changed", "The job was changed in the window since the plan was made (its folders, mode, exclusions, old-version days, safety limit or Use this folder anyway), so nothing was backed up; make a new plan.").with_state("job_changed");
     if !same_job(&job, &pf.job) {
-        return Err(Failure::new("changed", "The job was changed in the window since the plan was made (its folders, mode, exclusions, old-version days or safety limit), so nothing was backed up; make a new plan.").with_state("job_changed"));
-    }
-    if read_state(&job, s).state().is_none_or(|x| x.paused) {
-        return Err(Failure::refused("The job is paused (or its state could not be read): the person said not now, so nothing was backed up.", "paused"));
-    }
-    if job.adopt {
-        return Err(needs_window(&["use_anyway_pending"]));
-    }
-    if on_share(&job.source) || on_share(&job.dest) {
-        return Err(needs_window(&["share"]));
+        return Err(job_changed());
     }
     // The job's own data folder held, and the job's run lock taken in it: the tray's run of this
     // job (and its restore) waits from here until this run ends, and one of theirs makes this busy.
     let data_hold = Arc::new(hold_data(&job.id, s)?);
     let run_lock = take_run_lock(&data_hold)?;
     dev_pause(&s.paths.local_data, "locked");
-    // Both folders walked and held until the end; the plan made again by the same rules plan
-    // judged, on the folders held.
     let ends = check_ends(&job, &saved_jobs(s)?, s)?;
-    let holds = hold_sides(&job, &ends.places_ok.0, &ends.places_ok.1)?;
-    let b = build(&job.id, max, s)?;
-    if !same_job(&b.job, &pf.job) {
-        return Err(Failure::new("changed", "The job was changed in the window since the plan was made (its folders, mode, exclusions, old-version days or safety limit), so nothing was backed up; make a new plan.").with_state("job_changed"));
-    }
-    if !b.complete() {
-        return Err(Failure::refused("The new plan was cut short (time or entry limits), so nothing was backed up.", "time_limit"));
-    }
-    // The same folders on the same volume as the plan saw (F20), and as this run holds them.
-    if ident_text(b.src_id) != pf.source || ident_text(b.dst_id) != pf.dest || b.serial != pf.dest_serial || b.src_id != Some(holds.src_ident) || b.dst_id != Some(holds.dst_ident) {
-        return Err(Failure::new("changed", "A folder of the job is another folder or volume than the plan's (another drive, a folder replaced), so nothing was backed up; make a new plan.").with_state("side_changed"));
-    }
-    // Every rule plan judged, again (`ready` in a plan file is never a key).
-    let words = not_ready_words(&b);
-    let window: Vec<&str> = words.iter().copied().filter(|w| matches!(*w, "safety_stop" | "use_anyway_pending" | "older_marker" | "share")).collect();
-    if !window.is_empty() {
-        return Err(needs_window(&window));
-    }
-    if words.contains(&"paused") {
-        return Err(Failure::refused("The job is paused (or its state could not be read): the person said not now, so nothing was backed up.", "paused"));
-    }
-    if words.contains(&"no_space") {
-        return Err(Failure::refused("The backup's drive has fewer free bytes than the plan copies, so nothing was backed up.", "no_space"));
-    }
-    if words.contains(&"nothing_to_do") {
-        return Err(Failure::refused("The plan has nothing to do, so nothing was backed up.", "nothing_to_do"));
-    }
-    // Row for row: the digest of the new plan's rows is the saved one's.
-    let bound = bind(&b)?;
-    if bound.digest != pf.digest {
-        let now: Vec<String> = bound.rows.iter().map(|(_, l)| l.clone()).collect();
-        let (items, total) = diff_rows(&pf.rows, &now);
-        return Err(rows_changed(items, total));
-    }
-    if !holds.still() {
-        return Err(Failure::new("changed", "A folder of the job is not the folder this run holds (its path leads elsewhere now), so nothing was backed up.").with_state("side_changed"));
-    }
-    // From here the engine may change the backup: the record says so, on the disk first.
+    let side_changed = || Failure::new("changed", "A folder of the job is another folder or volume than the plan's (another drive, a folder replaced, or the backup folder no longer as the plan's first run found it), so nothing was backed up; make a new plan.").with_state("side_changed");
+    // Every rule plan judged, again, on a plan made again (`ready` in a plan file is never a key):
+    // the same job, a whole plan, the same first run (or none), the same folders on the same volume
+    // (F20; a backup folder the first run makes has none yet), the job's own safety limit (Run
+    // anyway only for exactly the numbers the plan bound), space, and row for row the saved rows.
+    let judge = |b: &Built| -> Result<Bound, Failure> {
+        if !same_job(&b.job, &pf.job) {
+            return Err(job_changed());
+        }
+        if !b.complete() {
+            return Err(Failure::refused("The new plan was cut short (time or entry limits), so nothing was backed up.", "time_limit"));
+        }
+        let made_here = pf.first.as_deref() == Some("missing") && pf.dest.is_none();
+        if b.first.word() != pf.first.as_deref() || ident_text(b.src_id) != pf.source || (ident_text(b.dst_id) != pf.dest && !made_here) || b.serial != pf.dest_serial {
+            return Err(side_changed());
+        }
+        let words = not_ready_words(b, pf.allow.is_some());
+        let (hold, remove, replace) = b.verdict();
+        if words.contains(&"safety_stop") || pf.allow.is_some_and(|a| hold && (a.remove, a.replace) != (remove, replace)) {
+            return Err(Failure::refused("The job's safety limit holds this run (and the plan's Run anyway, if any, was for other numbers), so nothing was backed up.", "safety_stop").with_detail(format!("it would remove {remove} and replace {replace}")));
+        }
+        if words.contains(&"no_space") {
+            return Err(Failure::refused("The backup's drive has fewer free bytes than the plan copies, so nothing was backed up.", "no_space"));
+        }
+        if words.contains(&"nothing_to_do") {
+            return Err(Failure::refused("The plan has nothing to do, so nothing was backed up.", "nothing_to_do"));
+        }
+        // Row for row: the digest of the new plan's rows is the saved one's.
+        let bound = bind(b)?;
+        if bound.digest != pf.digest {
+            let now: Vec<String> = bound.rows.iter().map(|(_, l)| l.clone()).collect();
+            let (items, total) = diff_rows(&pf.rows, &now);
+            return Err(rows_changed(items, total));
+        }
+        Ok(bound)
+    };
+    // The record that the backup may change from here, on the disk first (F17).
     let start = (s.now)();
     let data = s.data_dir(&job.id);
-    let run_id = crate::versions::fresh_run_id(&job.dest, &data, &*s.zone, start);
-    let mut mark = RunMark {
-        state: "started".into(),
-        plan: pf.id.clone(),
-        job_id: job.id.clone(),
-        job_name: job.name.clone(),
-        owner_pid: Some(std::process::id()),
-        owner_started: cli_runs::own_start(),
-        run_id: Some(run_id.clone()),
-        started_ms: Some((s.now_ms)()),
-        ..RunMark::default()
+    let mut mark = RunMark { state: "started".into(), plan: pf.id.clone(), job_id: job.id.clone(), job_name: job.name.clone(), owner_pid: Some(std::process::id()), owner_started: cli_runs::own_start(), ..RunMark::default() };
+    let mut marked = false;
+    let start_mark = |taken: &mut Claim, mark: &mut RunMark| -> Result<(), Failure> {
+        mark.run_id = Some(crate::versions::fresh_run_id(&job.dest, &data, &*s.zone, start));
+        mark.started_ms = Some((s.now_ms)());
+        taken.write(mark).map_err(|e| Failure::new("io", "The run's record could not be written first, so nothing was backed up.").with_state("unmarked").with_detail(at_words(&e)))?;
+        taken.keep = true;
+        Ok(())
     };
-    if let Err(e) = taken.write(&mark) {
-        return Err(Failure::new("io", "The run's record could not be written first, so nothing was backed up.").with_state("unmarked").with_detail(at_words(&e)));
+    // A first run: the folder as the plan found it, the plan again row for row on it, and only then
+    // the claim, by handle (`prepare_destination`), recorded first.
+    let mut first_done: Option<First> = None;
+    if pf.first.is_some() {
+        let b0 = build(&job.id, max, pf.entries, s, None)?;
+        judge(&b0)?;
+        // `claiming`, on the disk before the first claim step; each step written before it is taken.
+        mark.state = "claiming".into();
+        start_mark(&mut taken, &mut mark)?;
+        marked = true;
+        // A take-over uses the person's "Use this folder anyway" up, recorded before the folder is
+        // touched; given back if the claim does not happen after all (a killed one: `adopt_stands`).
+        let takes_over = matches!(b0.first, First::TakeOver { .. });
+        if takes_over && let Err(f) = spend_yes(&job, b0.dst_id, s) {
+            return Err(refused_after_start(&taken, &mut mark, f, s));
+        }
+        dev_pause(&s.paths.local_data, "started");
+        let claimed = {
+            let unmarked = |e: AtError| Failure::new("io", "The first run's record could not be written before its next step, so that step was not taken.").with_state("unmarked").with_detail(at_words(&e));
+            let mut before = |step: &'static str| -> Result<(), Failure> {
+                mark.claim_steps.push(step.to_string());
+                taken.write(&mark).map_err(unmarked)?;
+                if step == "marker" && takes_over {
+                    update_spent(&job, s, |r| r.marker_begun = true).map_err(unmarked)?;
+                }
+                dev_pause(&s.paths.local_data, &format!("claim:{step}"));
+                Ok(())
+            };
+            prepare_destination(&job, &ends.places_ok.1, &b0, start, &mut before)
+        };
+        if let Err(f) = claimed {
+            if takes_over {
+                unspend_yes(&job, s);
+            }
+            return Err(refused_after_start(&taken, &mut mark, f, s));
+        }
+        if takes_over {
+            let _ = update_spent(&job, s, |r| {
+                r.done = true;
+                r.owner_pid = None;
+                r.owner_started = None;
+            });
+        }
+        // Claimed: from here the engine may change the backup, said on the disk first.
+        mark.state = "started".into();
+        if let Err(e) = taken.write(&mark) {
+            let f = Failure::new("io", "The run's record could not be written first, so nothing was backed up.").with_state("unmarked").with_detail(at_words(&e));
+            return Err(refused_after_start(&taken, &mut mark, f, s));
+        }
+        first_done = Some(b0.first.clone());
     }
-    taken.keep = true;
-    dev_pause(&s.paths.local_data, "started");
-    let eng = engine_run(&b, &bound, &holds, data_hold.clone(), s, hooks, deadline, start);
+    // Both folders held until the end; the plan made again by the same rules plan judged, on the
+    // folders held (a first run's as its plan made it, on the folder it just claimed).
+    let held = (|| -> Result<(Holds, Built, Bound), Failure> {
+        let holds = hold_sides(&job, &ends.places_ok.0, &ends.places_ok.1)?;
+        let b = build(&job.id, max, pf.entries, s, first_done.as_ref())?;
+        let bound = judge(&b)?;
+        // The very folders this run holds.
+        if b.src_id != Some(holds.src_ident) || b.dst_id != Some(holds.dst_ident) || !holds.still() {
+            return Err(side_changed());
+        }
+        Ok((holds, b, bound))
+    })();
+    let (holds, b, bound) = match held {
+        Ok(x) => x,
+        Err(f) if marked => return Err(refused_after_start(&taken, &mut mark, f, s)),
+        Err(f) => return Err(f),
+    };
+    if !marked {
+        start_mark(&mut taken, &mut mark)?;
+        dev_pause(&s.paths.local_data, "started");
+    }
+    let eng = engine_run(&b, &bound, &holds, data_hold.clone(), s, hooks, deadline, start, pf.allow);
     dev_pause(&s.paths.local_data, "outcome");
     let side_moved = eng.side_moved || !holds.still();
     drop(holds);
@@ -4752,6 +5298,30 @@ fn run_inner(q: &RunLine, s: &Services, hooks: &Hooks) -> Result<Outcome<J>, Fai
     // Refused before it began (an end not there): nothing changed, the plan stays runnable.
     let _ = taken.write(&mark);
     Ok(Outcome { result: if began { Some(result) } else { None }, error })
+}
+
+/// A run refused after its `started` record was written (a first run's claim failed, or a check
+/// after it): the record says `refused` with the error, its owner gone; the engine never ran.
+fn refused_after_start(taken: &Claim, mark: &mut RunMark, f: Failure, s: &Services) -> Failure {
+    // A first run's claim that took steps changed the backup folder: said so, never "refused"
+    // (which means nothing changed), with the steps taken in the record and in the error.
+    let f = if mark.claim_steps.is_empty() {
+        mark.state = "refused".into();
+        f
+    } else {
+        mark.state = "claim_unfinished".into();
+        let detail = f.detail.clone();
+        let mut g = Failure::refused("The first run claimed part of the backup folder and then stopped (error.items lists the steps taken; detail says why), so nothing was backed up; make a new plan.", "claim_unfinished").with_items(mark.claim_steps.iter().map(|w| J::from(w.as_str())).collect());
+        g.detail = Some(format!("{} ({})", f.state.unwrap_or(f.code), detail.unwrap_or_default()));
+        g
+    };
+    mark.error_code = Some(f.code.into());
+    mark.error_state = f.state.map(str::to_string);
+    mark.ended_ms = Some((s.now_ms)());
+    mark.owner_pid = None;
+    mark.owner_started = None;
+    let _ = taken.write(mark);
+    f
 }
 
 /// The jobs as saved now (for the saved servers of the path rule).
@@ -4789,7 +5359,7 @@ struct EngineOut {
 /// the very entries the plan saw in both trees (kind, size, time, file id): a step that is not is
 /// left as `changed` and the run goes on. The stop is the tray's Cancel: between two files.
 #[allow(clippy::too_many_arguments)]
-fn engine_run(b: &Built, bound: &Bound, holds: &Holds, data: Arc<guard::OwnFolder>, s: &Services, hooks: &Hooks, deadline: Instant, start: i64) -> EngineOut {
+fn engine_run(b: &Built, bound: &Bound, holds: &Holds, data: Arc<guard::OwnFolder>, s: &Services, hooks: &Hooks, deadline: Instant, start: i64, allow: Option<crate::job::Allowance>) -> EngineOut {
     use std::os::windows::io::AsRawHandle;
     let mut ctl = Control::default();
     // Every file operation of the run by handle, through the folders this run holds.
@@ -4808,6 +5378,7 @@ fn engine_run(b: &Built, bound: &Bound, holds: &Holds, data: Arc<guard::OwnFolde
         src_ents: bound.src_ents.clone(),
         gone: gone.clone(),
         ea_lost: ea_lost.clone(),
+        adopts: b.first != First::No,
     }));
     let cancel: Arc<AtomicI32> = ctl.cancel.clone();
     let side_moved = Arc::new(AtomicBool::new(false));
@@ -4826,7 +5397,7 @@ fn engine_run(b: &Built, bound: &Bound, holds: &Holds, data: Arc<guard::OwnFolde
     };
     // The engine's listing: both trees by this companion's own Tree, within the run's deadline.
     let left = deadline.saturating_duration_since(Instant::now());
-    let budget = Arc::new(Budget::new(left, s.entry_cap));
+    let budget = Arc::new(Budget::new(left, if b.entries == ENTRY_CAP { s.entry_cap } else { b.entries }));
     let src_tree = Arc::new(Tree::source(b.src_c.clone(), b.src_id, budget.clone()));
     let dst_tree = Arc::new(Tree::new(b.dst_c.clone(), b.dst_id, budget));
     ctl.list_with = Some(Box::new(move |side: Side, rel: &str| match side {
@@ -4887,7 +5458,7 @@ fn engine_run(b: &Built, bound: &Bound, holds: &Holds, data: Arc<guard::OwnFolde
         }));
     }
     let data = s.data_dir(&b.job.id);
-    let req = crate::run::Request { job: &b.job, allow: None, zone: &*s.zone, start, data: &data };
+    let req = crate::run::Request { job: &b.job, allow, zone: &*s.zone, start, data: &data };
     let finished = AtomicBool::new(false);
     let why: Mutex<Option<&'static str>> = Mutex::new(None);
     let out = std::thread::scope(|sc| {
@@ -5067,7 +5638,7 @@ fn ran_result(b: &Built, bound: &Bound, eng: &EngineOut, side_moved: bool, limit
     let nothing_done = counts.copied == 0 && counts.removed == 0 && counts.versioned == 0;
     let not_done = rows.changed + rows.failed + rows.left + rows.gone + rows.not_reached;
     let error = match rec.result {
-        RunResult::Held => Some(needs_window(&["safety_stop"]).with_detail(format!("The engine held the run before changing anything (it would remove {} and replace {}); its history records a held run, and the tray offers Run anyway.", rec.would_remove, rec.would_replace))),
+        RunResult::Held => Some(Failure::refused("The job's safety limit held the run before it changed anything (the folders changed since the plan); its history records a held run, as the tray's.", "safety_stop").with_detail(format!("it would remove {} and replace {}", rec.would_remove, rec.would_replace))),
         RunResult::Failed if nothing_done => Some(Failure::refused("The run failed before it changed anything (message_code says why), so nothing was backed up.", "run_failed")),
         RunResult::Failed => Some(Failure::new("partial", "The run failed part way (message_code says why); result says what was done before.").with_state("run_failed")),
         RunResult::Cancelled => Some(Failure::new("partial", "The run stopped before it was done (result says what was done); plan again for the rest.").with_state(stopped.unwrap_or("stopped"))),
@@ -5155,12 +5726,29 @@ fn settle_orphans(s: &Services, only: Option<&str>) -> usize {
             continue;
         }
         let Some(m) = read_run_mark(&plans, id) else { continue };
-        if !matches!(m.state.as_str(), "started" | "claimed") || m.owner_pid.is_some_and(|pid| (s.alive)(pid, m.owner_started)) {
+        if !matches!(m.state.as_str(), "started" | "claimed" | "claiming") || m.owner_pid.is_some_and(|pid| (s.alive)(pid, m.owner_started)) {
             continue;
         }
         let Ok(_lock) = plans.lock(&format!("{id}.lock")) else { continue };
-        let Some(mut m) = read_run_mark(&plans, id).filter(|m| matches!(m.state.as_str(), "started" | "claimed")) else { continue };
+        let Some(mut m) = read_run_mark(&plans, id).filter(|m| matches!(m.state.as_str(), "started" | "claimed" | "claiming")) else { continue };
         if m.owner_pid.is_some_and(|pid| (s.alive)(pid, m.owner_started)) {
+            continue;
+        }
+        // Killed while a first run claimed its folder: the steps begun are on the record (each
+        // written before it was taken); the engine never ran. The person's yes is judged live
+        // again by `adopt_stands` (given back unless the claim's marker step began and the folder
+        // now carries this job's marker).
+        if m.state == "claiming" {
+            m.state = if m.claim_steps.is_empty() { "interrupted".into() } else { "claim_unfinished".into() };
+            m.began = Some("no".into());
+            m.ended_ms = Some((s.now_ms)());
+            m.owner_pid = None;
+            m.owner_started = None;
+            m.error_code = Some("io".into());
+            m.error_state = Some("interrupted".into());
+            if plans.write(&format!("{id}.applied"), &serde_json::to_vec_pretty(&m).unwrap_or_default(), true).is_ok() {
+                settled += 1;
+            }
             continue;
         }
         // Killed while it checked: nothing was changed, the plan may be run again.
@@ -5234,6 +5822,7 @@ fn mark_json(m: &RunMark, id: &str) -> Option<J> {
         "counts" => m.counts.as_ref().map_or(J::Null, counts_json),
         "rows" => m.rows.as_ref().map_or(J::Null, rows_json),
         "stopped" => word(STOPPED_VALUES, &m.stopped)?,
+        "claim_steps" => J::Arr(m.claim_steps.iter().filter_map(|w| CLAIM_STEP_VALUES.iter().copied().find(|x| x == w)).map(J::from).collect()),
         "error" => error_json(&m.error_code, &m.error_state)?,
     })
 }
@@ -5272,6 +5861,11 @@ struct RestoreRec {
     to: String,
     name: String,
     temp: String,
+    /// `--into-backup` (its temporary file is the job's own: the next run sets it aside).
+    into_backup: bool,
+    /// What was in its place: the name it was renamed to beside it, or the old versions folder's
+    /// run id (`--into-backup`); empty when nothing was there.
+    aside: String,
     owner_pid: Option<u32>,
     owner_started: Option<i64>,
     started_ms: Option<i64>,
@@ -5298,6 +5892,8 @@ fn restore_json(r: &RestoreRec, id: &str) -> Option<J> {
         "to" => text(&r.to),
         "file" => text(&file.to_string_lossy()),
         "temp" => (state == "interrupted" && is_restore_temp(&r.temp)).then(|| r.temp.clone()),
+        "into_backup" => r.into_backup,
+        "set_aside" => (!r.aside.is_empty()).then(|| text(&r.aside)),
         "bytes" => r.bytes,
         "started" => ms_time(r.started_ms),
         "ended" => ms_time(r.ended_ms),
@@ -5370,7 +5966,7 @@ fn restore_shape(r: &RestoreRec) -> bool {
         && crate::time::parse_run_id(&r.run).is_some()
         && rel_path(&r.path).as_deref() == Some(r.path.as_str())
         && guard::check_new_name(OsStr::new(&r.name)).is_ok()
-        && is_restore_temp(&r.temp)
+        && ((r.into_backup && r.temp.is_empty()) || is_restore_temp(&r.temp))
         && r.owner_pid.is_some()
         && r.started_ms.is_some()
         && (r.state != "copied" || r.sha256.as_ref().is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())))
@@ -5398,81 +5994,384 @@ fn to_refused(given: &Path, w: guard::WalkRefusal) -> Failure {
         guard::WalkRefusal::NotAFolder => core::path_refusal(&APP, "--to folder", given, guard::Refusal::NotAFolder),
         guard::WalkRefusal::Changed => Failure::new("changed", "The --to folder changed while it was looked at, so nothing was written.").with_path(given),
         guard::WalkRefusal::Os(c) => Failure::refused("The --to folder could not be opened, so nothing was written.", "unknown_folder").with_path(given).with_detail(core::os_words(&std::io::Error::from_raw_os_error(c as i32))),
-        w => Failure::refused("The --to folder is not a plain folder on this PC's own disks (a link at it or on the way to it, a share, a mapped drive), so nothing was written.", w.word()).with_path(given),
+        w => Failure::refused("The --to folder is not a plain folder (a symbolic link at it or on the way to it, or a junction onto something other than a local disk), so nothing was written.", w.word()).with_path(given),
     }
 }
 
-/// `restore <job> <path> --run <id> --to <folder>`: the version picked from the backup's own store,
-/// a copy written new into `--to` and checked, every step recorded first.
+/// `--to` on a mapped drive or a share, refused as the guard's words say it.
+fn to_reach_refused(given: &Path, r: Reach) -> Failure {
+    match r {
+        Reach::Missing(_) => core::path_refusal(&APP, "--to folder", given, guard::Refusal::NoFolder),
+        Reach::NotAFolder(_) => core::path_refusal(&APP, "--to folder", given, guard::Refusal::NotAFolder),
+        Reach::Link(_) => Failure::refused("A folder on the way to the --to folder is a link, which the command line never follows, so nothing was written.", "link_in_path").with_path(given),
+        Reach::Elsewhere => core::path_refusal(&APP, "--to folder", given, guard::Refusal::LinkElsewhere),
+        Reach::NotConnected(w) => Failure::refused("The drive or network share of the --to folder is not there now, so nothing was written.", "not_connected").with_path(given).with_detail(w),
+        Reach::Failed(_, w) => Failure::refused("The --to folder could not be opened, so nothing was written.", "unknown_folder").with_path(given).with_detail(w),
+    }
+}
+
+/// The kept version `restore` reads: below the backup folder (proved this job's by its marker, its
+/// identity kept), `.vibebackup\versions\<run>\<path>`, every step opened as itself from the backup
+/// folder (no link followed, a share's too), each name exactly as stored (found in its folder's own
+/// listing: no short name, no other case), the last a plain file on the disk (no placeholder, no
+/// temp).
+struct Kept {
+    dst_c: Checked,
+    dst_id: Option<FileId>,
+    above: Vec<Vec<u16>>,
+    name: Vec<u16>,
+}
+
+impl Kept {
+    fn find(job: &Job, dst_c: &Checked, run: &str, path: &str) -> Result<Kept, Failure> {
+        let (dh, _) = open_destination(job, dst_c)?;
+        let dst_id = folder_key(&dh);
+        drop(dh);
+        let no_version = || Failure::new("not_found", "The backup holds no old version at that path from that run (the path and the run must be exactly as versions lists them).").with_state("no_such_version").with_value(OsStr::new(path));
+        let parts: Vec<Vec<u16>> = [crate::plan::STORE_DIR, "versions", run].into_iter().chain(path.split('\\')).map(wide).collect();
+        let Some((name, above)) = parts.split_last() else { return Err(no_version()) };
+        if crate::plan::is_any_temp(&String::from_utf16_lossy(name)) {
+            return Err(no_version());
+        }
+        for (i, step) in parts.iter().enumerate() {
+            let folder = match reopen(dst_c, dst_id, &parts[..i]) {
+                Again::Here(h) => h,
+                Again::Changed => return Err(changed_failure(job)),
+                Again::Failed(..) => return Err(no_version()),
+            };
+            let entries = list_dir(&folder, 1_000_000).map_err(|_| no_version())?;
+            let last = i + 1 == parts.len();
+            match entries.iter().find(|e| &e.name == step) {
+                Some(e) if !e.link() && (if last { e.kind() == Kind::File } else { e.dir() && !online_only(e.attrs) }) => {}
+                _ => return Err(no_version()),
+            }
+        }
+        Ok(Kept { dst_c: dst_c.clone(), dst_id, above: above.to_vec(), name: name.clone() })
+    }
+
+    /// The kept file opened as itself for reading, through its folders reopened from the backup
+    /// folder by identity; None when it is not the plain file it was.
+    fn open(&self) -> Option<H> {
+        let Again::Here(folder) = reopen(&self.dst_c, self.dst_id, &self.above) else { return None };
+        let h = open_in(&folder, &self.name, true).ok()?;
+        match h.attributes() {
+            Some((a, _)) if a & (ATTR_DIRECTORY | ATTR_REPARSE | ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) == 0 => Some(h),
+            _ => None,
+        }
+    }
+}
+
+/// A file in a folder held open read whole as itself (no link followed), hashed: its SHA-256 and
+/// its size.
+fn hash_in(folder: HANDLE, name: &str) -> Option<(String, u64)> {
+    use std::io::Read;
+    let (h, _) = nt_rel(folder, &wide(name), GENERIC_READ_ | FILE_READ_ATTRIBUTES, 0x1, NT_OPEN, OPT_FILE | OPT_SYNC | OPT_AS_ITSELF).ok()?;
+    if h.attributes().is_none_or(|(a, _)| a & ATTR_REPARSE != 0) {
+        return None;
+    }
+    let mut f = into_file(h);
+    let mut d = Digest::new()?;
+    let mut buf = vec![0u8; RESTORE_PART];
+    let mut n = 0u64;
+    loop {
+        let k = f.read(&mut buf).ok()?;
+        if k == 0 {
+            break;
+        }
+        n += k as u64;
+        if !d.add(&buf[..k]) {
+            return None;
+        }
+    }
+    Some((d.hex()?, n))
+}
+
+/// The file `name` in a folder held open deleted when it is a plain file (by its handle, as itself).
+fn delete_in(folder: HANDLE, name: &str) {
+    if let Ok((h, _)) = nt_rel(folder, &wide(name), DELETE_ | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES_, SHARE_ALL, NT_OPEN, OPT_FILE | OPT_SYNC | OPT_AS_ITSELF)
+        && h.attributes().is_some_and(|(a, _)| a & ATTR_REPARSE == 0)
+    {
+        let _ = set_basic(&h, 0x80, None);
+        let _ = delete_open(&h);
+    }
+}
+
+/// `name` in a folder held open renamed beside itself (`stem (tag).ext`, then `stem (tag 2).ext`
+/// and on: `versions::rename_beside`'s names), by its handle, never over anything: the name it got;
+/// None when nothing of that name is there. A folder of that name is never renamed (`exists`).
+fn rename_beside_in(folder: HANDLE, name: &str, tag: &str) -> Result<Option<String>, std::io::Error> {
+    let (e, _) = match nt_rel(folder, &wide(name), DELETE_ | FILE_READ_ATTRIBUTES, SHARE_ALL, NT_OPEN, OPT_SYNC | OPT_AS_ITSELF) {
+        Ok(x) => x,
+        Err(e) if missing(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if e.attributes().is_none_or(|(a, tag_)| a & ATTR_DIRECTORY != 0 && !(a & ATTR_REPARSE != 0 && tag_ & SURROGATE != 0)) {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    let p = Path::new(name);
+    let stem = p.file_stem().map_or_else(|| name.to_string(), |s| s.to_string_lossy().into_owned());
+    let ext = p.extension().map(|x| x.to_string_lossy().into_owned());
+    for n in 1..1000 {
+        let mut cand = if n == 1 { format!("{stem} ({tag})") } else { format!("{stem} ({tag} {n})") };
+        if let Some(x) = &ext {
+            cand.push('.');
+            cand.push_str(x);
+        }
+        match rename_into(&e, folder, &cand) {
+            Ok(()) => return Ok(Some(cand)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::other("every name beside it is taken"))
+}
+
+/// `from` in a folder held open renamed to `to` by its handle, never over anything.
+fn rename_in(folder: HANDLE, from: &str, to: &str) -> std::io::Result<()> {
+    let (e, _) = nt_rel(folder, &wide(from), DELETE_ | FILE_READ_ATTRIBUTES, SHARE_ALL, NT_OPEN, OPT_SYNC | OPT_AS_ITSELF)?;
+    if e.attributes().is_none_or(|(a, _)| a & ATTR_REPARSE != 0) {
+        return Err(in_way());
+    }
+    rename_into(&e, folder, to)
+}
+
+/// The kept version copied into `folder` (held open) under the new name `temp` (made new, no
+/// sharing): in parts, each part read from the kept file opened again as itself and proved the
+/// same (id where the file system gives one, size, time); flushed, then read back and compared
+/// (SHA-256). The bytes and the hash.
+fn copy_kept(kept: &Kept, folder: HANDLE, temp: &str, deadline: Instant, made: &AtomicBool) -> Result<(u64, String), Failure> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let (out, _) = nt_rel(folder, &wide(temp), GENERIC_WRITE_ | FILE_READ_ATTRIBUTES, 0, NT_CREATE, OPT_FILE | OPT_SYNC).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists { Failure::new("io", "The restore's temporary name was taken, so nothing was written.") } else { Failure::new("io", "The copy could not be made in the folder, so nothing was written.").with_detail(core::os_words(&e)) }
+    })?;
+    made.store(true, Ordering::Relaxed);
+    let mut d = Digest::new().ok_or_else(|| Failure::new("io", "SHA-256 is not available, so nothing was written."))?;
+    let changed = || Failure::refused("The kept version changed while it was copied, so nothing was written.", "changed_while_reading");
+    let written = |e: std::io::Error| Failure::new("io", "The copy could not be written, so nothing was written.").with_detail(core::os_words(&e));
+    let (mut offset, mut stamp) = (0u64, None::<(Option<FileId>, u64, u64)>);
+    let mut buf = vec![0u8; RESTORE_PART];
+    {
+        let mut w = std::mem::ManuallyDrop::new(borrowed_file(&out));
+        loop {
+            if Instant::now() >= deadline {
+                return Err(Failure::refused("The copy was not done within --max, so nothing was written (the part copied was removed).", "time_limit"));
+            }
+            // The kept file opened again for each part (no handle in the store kept between parts).
+            let h = kept.open().ok_or_else(changed)?;
+            let (size, mtime) = h.size_and_time().ok_or_else(changed)?;
+            let st = (h.id(), size, mtime);
+            if stamp.is_some_and(|s| s != st) {
+                return Err(changed());
+            }
+            stamp = Some(st);
+            let mut got = 0usize;
+            {
+                let mut f = std::mem::ManuallyDrop::new(borrowed_file(&h));
+                f.seek(SeekFrom::Start(offset)).map_err(|_| changed())?;
+                while got < buf.len() {
+                    let k = f.read(&mut buf[got..]).map_err(|_| changed())?;
+                    if k == 0 {
+                        break;
+                    }
+                    got += k;
+                }
+            }
+            drop(h);
+            if got == 0 {
+                break;
+            }
+            w.write_all(&buf[..got]).map_err(written)?;
+            if !d.add(&buf[..got]) {
+                return Err(Failure::new("io", "SHA-256 failed, so nothing was written."));
+            }
+            offset += got as u64;
+        }
+        if stamp.is_some_and(|s| s.1 != offset) {
+            return Err(changed());
+        }
+        w.flush().map_err(written)?;
+        w.sync_all().map_err(|e| Failure::new("io", "The copy could not be flushed to the disk, so nothing was written.").with_detail(core::os_words(&e)))?;
+    }
+    drop(out);
+    let want = d.hex().ok_or_else(|| Failure::new("io", "SHA-256 failed, so nothing was written."))?;
+    // Read back as itself and compared: only a whole, checked copy takes the name.
+    match hash_in(folder, temp) {
+        Some((h, n)) if h == want && n == offset => Ok((offset, want)),
+        _ => Err(Failure::refused("The copy's bytes were not the kept version's, so it was removed and nothing was written.", "not_verified")),
+    }
+}
+
+/// `--into-backup`'s run operations on the held backup, the job's run lock, and the restore's own
+/// run id (its old versions folder).
+type IntoBackup = (HandleOps, guard::Lock, String);
+
+/// Where a restore writes: the folder held open, and what holds it.
+enum Target {
+    /// `--to` on this PC's disks, walked by the guard (its last folder held by the walk).
+    Walked(guard::Walked),
+    /// `--to` on a mapped drive or a saved job's share, opened as itself.
+    Held(H),
+    /// `--into-backup`: the backup folder held (never deleting shared), its store, and the folder
+    /// below it the file goes back into (None: the backup folder itself). The run's operations
+    /// borrow the first two: they live as long as this.
+    Backup { root: H, store: H, folder: Option<H> },
+}
+
+impl Target {
+    fn raw(&self) -> Option<HANDLE> {
+        use std::os::windows::io::AsRawHandle;
+        match self {
+            Target::Walked(w) => w.folder().map(|h| h.as_raw_handle() as HANDLE),
+            Target::Held(h) => Some(h.0),
+            Target::Backup { root, store, folder } => {
+                let _ = store;
+                Some(folder.as_ref().map_or(root.0, |f| f.0))
+            }
+        }
+    }
+}
+
+/// `restore <job> <path> --run <id> (--to <folder> [--as] [--replace] | --into-backup)`: the version
+/// picked from the backup's own store, a copy written new into the folder and checked, the file in
+/// its place set aside first (beside it, or into old versions), every step recorded first.
 fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure> {
+    let _ = call;
     let started = Instant::now();
     let deadline = started + s.max_override.unwrap_or(q.max);
     let (job, jobs) = pick(&q.job, s)?;
-    let Some(to_text) = q.to.as_ref() else { return Err(needs_window(&["into_backup"])) };
     let ends = check_ends(&job, &jobs, s)?;
-    if on_share(&job.dest) {
-        return Err(Failure::refused("The job's backup is on a network share: restore reads this PC's own disks only this round, so nothing was written.", "share").with_path(&job.dest));
-    }
-    // --to: the path rule (an argument: a share only on a server with a drive letter mapped), the
-    // output folder's rule (there, not VibeBackup's own, not Windows' when elevated), then walked
-    // from its drive down (no link at it or on the way, this PC's own disks only).
-    let given = Path::new(to_text);
-    let to_c = guard::check_path(given, &s.cwd, s).map_err(|r| core::path_refusal(&APP, "--to folder", given, r))?;
-    let (protected, _) = protected_with(vec![s.paths.config.clone(), s.paths.local_data.clone()], s.protect_system);
-    guard::check_output_folder(&to_c, &protected, &*s.probe).map_err(|r| core::path_refusal(&APP, "--to folder", given, r))?;
-    // A junction on the way (a Documents folder moved to another local disk) is judged by its
-    // target and passed; a symbolic link is refused.
-    let to_w = guard::walk(&to_c, guard::WalkRules { junctions: true, ..guard::WalkRules::default() }).map_err(|w| to_refused(given, w))?;
-    if !to_w.is_folder() {
-        return Err(core::path_refusal(&APP, "--to folder", given, guard::Refusal::NotAFolder));
-    }
-    // Never into a job's source or backup, or a folder inside one: by where the folders really
-    // are (`guard::inside`: final paths and identities), each job's folders on this PC's own disks
-    // (a share holds no local folder, and is never opened here).
-    let local: Vec<PathBuf> = jobs.iter().filter(|j| crate::job::id_ok(&j.id)).flat_map(|j| [j.source.clone(), j.dest.clone()]).filter(|p| p.to_str().and_then(guard::server_of).is_none() && !on_share(p)).collect();
-    match guard::inside(&to_c, &local) {
-        Ok(false) => {}
-        Ok(true) => return Err(needs_window(&["into_job_folder"])),
-        Err(r) => return Err(core::path_refusal(&APP, "--to folder", given, r)),
-    }
-    // The version: the backup proven this job's (F20), then the store's own entries walked from
-    // the backup's drive down by their exact names as versions lists them (no link, no odd or
-    // short name, no placeholder: the walk refuses each), the last a regular file, no temp.
-    let (dh, _) = open_destination(&job, &ends.places_ok.1)?;
-    drop(dh);
-    let no_version = || Failure::new("not_found", "The backup holds no old version at that path from that run (the path and the run must be exactly as versions lists them).").with_state("no_such_version").with_value(OsStr::new(&q.path));
-    let parts: Vec<&str> = [crate::plan::STORE_DIR, "versions", q.run.as_str()].into_iter().chain(q.path.split('\\')).collect();
-    let name = parts.last().copied().unwrap_or_default().to_string();
-    if crate::plan::is_any_temp(&name) {
-        return Err(no_version());
-    }
-    let vpath = guard::check_path(&parts.iter().fold(ends.places_ok.1.as_path().to_path_buf(), |p, x| p.join(x)), &s.cwd, s).map_err(|_| no_version())?;
-    let vw = match guard::walk(&vpath, guard::WalkRules::default()) {
-        Ok(w) if !w.is_folder() => w,
-        Ok(_) | Err(guard::WalkRefusal::Missing { .. } | guard::WalkRefusal::NotAFolder | guard::WalkRefusal::Link | guard::WalkRefusal::OddName | guard::WalkRefusal::Placeholder) => return Err(no_version()),
-        Err(w) => return Err(Failure::refused("The backup's old versions could not be read.", w.word()).with_path(&crate::versions::store(&job.dest))),
+    let dst_c = ends.places_ok.1.clone();
+    let places = saved(&jobs, s);
+    // The kept version, found first (nothing is held or made for a version that is not there).
+    let kept = Kept::find(&job, &dst_c, &q.run, &q.path)?;
+    let own_name = String::from_utf16_lossy(&kept.name);
+    // What the restore writes into, and as what.
+    let (target, to_shown, name, temp, set_aside_word, into): (Target, PathBuf, String, String, &'static str, Option<IntoBackup>) = if q.into_backup {
+        // The window's Restore: the job's run lock, the backup folder held, its folders below
+        // opened as themselves (missing ones made), the job's own temporary name.
+        let data_hold = Arc::new(hold_data(&job.id, s)?);
+        let lock = take_run_lock(&data_hold)?;
+        let (root, ident) = hold_end("destination", &dst_c, &job.dest)?;
+        let store = match nt_rel(std::os::windows::io::AsRawHandle::as_raw_handle(&root) as HANDLE, &wide(crate::plan::STORE_DIR), FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES, SHARE_NO_DELETE, NT_OPEN, OPT_DIR | OPT_SYNC | OPT_AS_ITSELF) {
+            Ok((h, _)) if h.attributes().is_some_and(|(a, _)| a & ATTR_DIRECTORY != 0 && a & ATTR_REPARSE == 0) => h,
+            _ => return Err(linked_store_failure(&job)),
+        };
+        let root = H(std::os::windows::io::IntoRawHandle::into_raw_handle(root) as HANDLE);
+        let token = crate::plan::temp_token(&job.id);
+        let ops = HandleOps {
+            src: Borrowed(root.0),
+            dst: Borrowed(root.0),
+            store: Borrowed(store.0),
+            roots: [(crate::scan::long(&job.dest), ident), (crate::scan::long(&job.dest), ident)],
+            data: data_hold,
+            local: s.paths.local_data.clone(),
+            job_id: job.id.clone(),
+            token: token.clone(),
+            kept: Vec::new(),
+            src_ents: HashMap::new(),
+            gone: Default::default(),
+            ea_lost: Default::default(),
+            adopts: false,
+        };
+        let (parents, file) = split_rel(&q.path);
+        for k in 1..=parents.len() {
+            match crate::run::StepOps::make_dir(&ops, &parents[..k].join("\\")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(Failure::new("io", "The folder the version goes back into could not be made in the backup, so nothing was written.").with_detail(core::os_words(&e)).with_path(&job.dest)),
+            }
+        }
+        let run_id = crate::run::StepOps::fresh_run_id(&ops, &*s.zone, (s.now)());
+        let tmp_rel = crate::plan::temp_name(&q.path, &token);
+        // A temp of the job's own at that name (a crashed run or restore) goes to old versions first.
+        if matches!(crate::run::StepOps::look(&ops, Side::Backup, &tmp_rel), Ok(Some(_))) {
+            ops.set_aside_at(&run_id, &tmp_rel).map(|_| ()).map_err(|e| Failure::new("io", "A temporary copy left in the backup could not be set aside, so nothing was written.").with_detail(core::os_words(&e)))?;
+        }
+        let folder = if parents.is_empty() { None } else { Some(dir_at(root.0, &parents, false).map_err(|e| Failure::new("io", "The folder the version goes back into could not be opened in the backup, so nothing was written.").with_detail(core::os_words(&e)))?) };
+        let shown = parents.iter().fold(dst_c.shown(), |p, x| p.join(x));
+        let tmp_name = split_rel(&tmp_rel).1.to_string();
+        (Target::Backup { root, store, folder }, shown, file.to_string(), tmp_name, "run_id", Some((ops, lock, run_id)))
+    } else {
+        let Some(to_text) = q.to.as_ref() else { return Err(Failure::new("internal", INTERNAL)) };
+        // --to: the path rule (an argument: a share on a server a saved job is on, or one with a
+        // drive letter mapped), the output folder's rule (there, not VibeBackup's own, not Windows'
+        // when elevated), then opened as itself: walked from its drive down on this PC's disks (no
+        // symbolic link; a junction onto a local disk judged by its target), step by step from the
+        // share's root on a mapped drive or a share (no link followed).
+        let given = Path::new(to_text);
+        let to_c = guard::check_path(given, &s.cwd, &places).map_err(|r| core::path_refusal(&APP, "--to folder", given, r))?;
+        // A share on this PC itself (also through a drive letter mapped to it) is never opened: a
+        // second name for a local folder, by text, nothing resolved.
+        let to_text_key = share_key(&to_c.shown(), &dos_target);
+        if share_root(&to_text_key).is_some_and(|(srv, _)| this_pc_server(&srv, &s.this_pc)) {
+            return Err(Failure::refused("The --to folder is a network share on this PC itself, so it was not opened.", "this_pc_share").with_path(given));
+        }
+        let (protected, _) = protected_with(vec![s.paths.config.clone(), s.paths.local_data.clone()], s.protect_system);
+        guard::check_output_folder(&to_c, &protected, &*s.probe).map_err(|r| core::path_refusal(&APP, "--to folder", given, r))?;
+        let net = on_share(&to_c.shown());
+        let target = if net {
+            Target::Held(open_folder_as(&to_c, SHARE_NO_DELETE).map_err(|r| to_reach_refused(given, r))?)
+        } else {
+            let w = guard::walk(&to_c, guard::WalkRules { junctions: true, ..guard::WalkRules::default() }).map_err(|w| to_refused(given, w))?;
+            if !w.is_folder() {
+                return Err(core::path_refusal(&APP, "--to folder", given, guard::Refusal::NotAFolder));
+            }
+            Target::Walked(w)
+        };
+        let raw = target.raw().ok_or_else(|| Failure::new("changed", "The --to folder changed while it was looked at, so nothing was written.").with_path(given))?;
+        // Where it really is, against every job's folders: never into a backup (or inside one); into
+        // a source (or inside one), the file there is renamed aside first, as the window does. A
+        // job's folder counts when --to is inside it by text (drive letters mapped to a share read as
+        // that share), or by where both really are: the saved folder opened as itself, else (on this
+        // PC's disks) walked with its junctions judged, so a folder saved through a junction is
+        // still that folder. A saved folder on a share is opened only when --to is on that very
+        // share (by text), and only for a few seconds: an offline server never stalls a restore.
+        let to_key = lent_raw(raw, place_key).ok_or_else(|| Failure::refused("Where the --to folder really is could not be told, so nothing was written.", "unknown_folder").with_path(given))?;
+        let mut into_source = false;
+        for j in jobs.iter().filter(|j| crate::job::id_ok(&j.id)) {
+            for (p, is_source) in [(&j.source, true), (&j.dest, false)] {
+                let Ok(c) = saved_path(p, &places, s) else { continue };
+                let by_text = key_under(&to_text_key, &share_key(&c.shown(), &dos_target));
+                let by_place = || -> bool {
+                    let k = if on_share(p) {
+                        let same_share = share_root(&share_key(&c.shown(), &dos_target)).is_some_and(|r| Some(r) == share_root(&to_text_key));
+                        if !net || !same_share {
+                            return false;
+                        }
+                        key_within(c.clone(), SHARE_LOOK)
+                    } else {
+                        open_folder(&c).ok().and_then(|h| place_key(&h)).or_else(|| walked_key(&c))
+                    };
+                    k.is_some_and(|k| key_under(&to_key, &k))
+                };
+                if by_text || by_place() {
+                    if !is_source {
+                        return Err(Failure::refused("The --to folder is a job's backup folder or inside one (--into-backup puts a version back into its backup), so nothing was written.", "into_backup_folder").with_path(given));
+                    }
+                    into_source = true;
+                }
+            }
+        }
+        let name = q.as_name.clone().unwrap_or_else(|| own_name.clone());
+        guard::check_new_name(OsStr::new(&name)).map_err(|r| core::path_refusal(&APP, "restored file", Path::new(&name), r))?;
+        if open_look_from(raw, &name).is_ok() && !(into_source || q.replace) {
+            return Err(core::path_refusal(&APP, "restored file", &to_c.shown().join(&name), guard::Refusal::Exists));
+        }
+        (target, to_c.shown(), name, restore_temp(), "name", None)
     };
-    let stored = vw.names();
-    if stored.len() < parts.len() || stored[stored.len() - parts.len()..].iter().zip(&parts).any(|(a, b)| a.to_str() != Some(*b)) {
-        return Err(no_version());
-    }
-    guard::check_new_name(OsStr::new(&name)).map_err(|r| core::path_refusal(&APP, "restored file", Path::new(&name), r))?;
-    let to_held = to_w.folder().ok_or_else(|| Failure::new("changed", "The --to folder changed while it was looked at, so nothing was written.").with_path(given))?;
-    if guard::stat_at(to_held, OsStr::new(&name)).is_ok() {
-        return Err(core::path_refusal(&APP, "restored file", &to_c.shown().join(&name), guard::Refusal::Exists));
-    }
-    // The record first (F17's order): pending, with its owner, before anything is made in --to.
+    let folder = target.raw().ok_or_else(|| Failure::new("changed", "The folder changed while it was looked at, so nothing was written."))?;
+    // The record first (F17's order): pending, with its owner, before anything is made.
     let plans = plans_folder(s, true)?.ok_or_else(|| Failure::new("io", "VibeBackup's plans folder could not be made, so nothing was written."))?;
     let rid = (0..50).map(|k| format!("{:015}-{:05}", (s.now_ms)().max(0) + k, std::process::id() % 100_000)).find(|id| matches!(plans.read_capped(&format!("{id}.restore"), 16), Err(ReadRefusal::Missing))).ok_or_else(|| Failure::new("io", "No free record id, so nothing was written."))?;
-    let temp = restore_temp();
     let mut rec = RestoreRec {
         state: "pending".into(),
         job_id: job.id.clone(),
         path: q.path.clone(),
         run: q.run.clone(),
-        to: to_c.shown().to_string_lossy().into_owned(),
+        to: to_shown.to_string_lossy().into_owned(),
         name: name.clone(),
-        temp: temp.clone(),
+        temp: if q.into_backup { String::new() } else { temp.clone() },
+        into_backup: q.into_backup,
         owner_pid: Some(std::process::id()),
         owner_started: cli_runs::own_start(),
         started_ms: Some((s.now_ms)()),
@@ -5482,15 +6381,53 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
     save(&rec).map_err(|e| Failure::new("io", "The restore's record could not be written first, so nothing was written.").with_state("unmarked").with_detail(at_words(&e)))?;
     dev_pause(&s.paths.local_data, "restore-pending");
     let made = AtomicBool::new(false);
-    let outcome = restore_copy(&vw, &name, to_held, &temp, deadline, &mut rec, &save, s, &made);
+    let mut aside: Option<String> = None;
+    let outcome = (|| -> Result<u64, Failure> {
+        let (bytes, sha) = copy_kept(&kept, folder, &temp, deadline, &made)?;
+        rec.state = "copied".into();
+        rec.bytes = Some(bytes);
+        rec.sha256 = Some(sha);
+        save(&rec).map_err(|e| Failure::new("io", "The restore's record could not be written, so the copy was removed and nothing was written.").with_state("unmarked").with_detail(at_words(&e)))?;
+        dev_pause(&s.paths.local_data, "restore-copied");
+        if let Some((ops, _, run_id)) = &into {
+            // The window's `versions::into_place`: the backup's file to old versions first, the copy
+            // into its place, the old one put back if that fails.
+            let tmp_rel = crate::plan::temp_name(&q.path, &ops.token);
+            return match crate::run::StepOps::put_in_place(ops, run_id, &q.path, &tmp_rel) {
+                Ok(had) => {
+                    aside = had.then(|| run_id.clone());
+                    Ok(bytes)
+                }
+                Err((e, _)) => Err(Failure::refused("The copy could not take the file's place in the backup (the backup's file was put back), so nothing was changed.", "not_put_back").with_detail(core::os_words(&e))),
+            };
+        }
+        // The file there now renamed beside it, never lost; then the copy takes the name.
+        aside = rename_beside_in(folder, &name, "before restore").map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists { core::path_refusal(&APP, "restored file", &to_shown.join(&name), guard::Refusal::Exists) } else { Failure::new("io", "The file there could not be renamed aside, so nothing was written.").with_detail(core::os_words(&e)) }
+        })?;
+        rec.aside = aside.clone().unwrap_or_default();
+        let _ = save(&rec);
+        if let Err(e) = rename_in(folder, &temp, &name) {
+            // Put back; only when that works is nothing set aside (else the record and the error
+            // name the file under the name it got beside it).
+            if let Some(a) = &aside
+                && rename_in(folder, a, &name).is_ok()
+            {
+                aside = None;
+            }
+            return Err(if e.kind() == std::io::ErrorKind::AlreadyExists { core::path_refusal(&APP, "restored file", Path::new(&name), guard::Refusal::Exists) } else { Failure::new("io", "The copy could not take its name, so it was removed and nothing was written.").with_detail(core::os_words(&e)) });
+        }
+        Ok(bytes)
+    })();
     // The temp it made is never left on a failure this process lives through; one it did not make
     // (its name taken by something else) is never touched.
     if outcome.is_err() && made.load(Ordering::Relaxed) {
-        let _ = guard::delete_at(to_held, OsStr::new(&temp));
+        delete_in(folder, &temp);
     }
     rec.ended_ms = Some((s.now_ms)());
     rec.owner_pid = None;
     rec.owner_started = None;
+    rec.aside = aside.clone().unwrap_or_default();
     match &outcome {
         Ok(_) => rec.state = "done".into(),
         Err(f) => {
@@ -5500,17 +6437,23 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
         }
     }
     let _ = save(&rec);
-    let bytes = outcome?;
-    let _ = call;
-    let file = to_c.shown().join(&name);
+    drop(into);
+    // A file renamed aside that could not be put back is named, never lost track of.
+    let bytes = outcome.map_err(|f| match &aside {
+        Some(a) => f.with_items(vec![obj! { "set_aside" => J::Obj(vec![(set_aside_word.to_string(), J::from(a.as_str()))]) }]),
+        None => f,
+    })?;
+    let file = to_shown.join(&name);
+    let aside_json = aside.map_or(J::Null, |a| J::Obj(vec![(set_aside_word.to_string(), J::from(a))]));
     Ok(J::result(
-        format!("{}: an old version ({}) was saved as a new file and checked byte for byte; nothing else was changed.", named(&job), crate::format::bytes(bytes)),
+        format!("{}: an old version ({}) was put back as a checked copy, byte for byte; what was in its place was set aside, never removed.", named(&job), crate::format::bytes(bytes)),
         vec![
             ("job", job_ref(&job)),
             ("path", J::from(q.path.clone())),
             ("run", J::from(q.run.clone())),
-            ("to", J::from(to_c.shown().to_string_lossy().into_owned())),
+            ("to", J::from(to_shown.to_string_lossy().into_owned())),
             ("file", J::from(core::lossy_os(file.as_os_str()).0)),
+            ("set_aside", aside_json),
             ("bytes", J::from(bytes)),
             ("verified", J::from(true)),
             ("record", J::from(rid)),
@@ -5518,66 +6461,41 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
     ))
 }
 
-/// The copy itself: the kept version read in parts as itself (each part through the store walked
-/// again from the backup's drive, its identity, size and time the first part's: else
-/// `changed_while_reading`), written into a temporary file made new inside the held `--to` folder,
-/// flushed, read back and compared (SHA-256), recorded `copied`, then renamed to its name by the
-/// folder's handle, never replacing anything. The bytes copied.
-#[allow(clippy::too_many_arguments)]
-fn restore_copy(vw: &guard::Walked, name: &str, to: &guard::Held, temp: &str, deadline: Instant, rec: &mut RestoreRec, save: &dyn Fn(&RestoreRec) -> Result<(), AtError>, s: &Services, made: &AtomicBool) -> Result<u64, Failure> {
-    use std::io::Write;
-    let mut out = guard::create_new_at(to, OsStr::new(temp)).map_err(|e| match e {
-        AtError::Exists => Failure::new("io", "The restore's temporary name was taken, so nothing was written."),
-        e => Failure::new("io", "The copy could not be made in the --to folder, so nothing was written.").with_detail(at_words(&e)),
-    })?;
-    made.store(true, Ordering::Relaxed);
-    let mut d = Digest::new().ok_or_else(|| Failure::new("io", "SHA-256 is not available, so nothing was written."))?;
-    let changed = || Failure::refused("The kept version changed while it was copied, so nothing was written.", "changed_while_reading");
-    let (mut offset, mut stamp) = (0u64, None::<guard::Stamp>);
-    loop {
-        if Instant::now() >= deadline {
-            return Err(Failure::refused("The copy was not done within --max, so nothing was written (the part copied was removed).", "time_limit"));
-        }
-        // The store walked again for each part (no handle in it kept between parts).
-        let w = vw.rewalk().map_err(|_| changed())?;
-        let folder = w.folder().ok_or_else(changed)?;
-        let part = guard::read_part_at(folder, OsStr::new(name), offset, RESTORE_PART, stamp.as_ref()).map_err(|_| changed())?;
-        drop(w);
-        let (bytes, st) = match part {
-            guard::Part::Read(b, st) => (b, st),
-            guard::Part::Changed(_) => return Err(changed()),
-        };
-        stamp = Some(st);
-        if bytes.is_empty() {
-            break;
-        }
-        out.write_all(&bytes).map_err(|e| Failure::new("io", "The copy could not be written, so nothing was written.").with_detail(core::os_words(&e)))?;
-        if !d.add(&bytes) {
-            return Err(Failure::new("io", "SHA-256 failed, so nothing was written."));
-        }
-        offset += bytes.len() as u64;
-    }
-    if stamp.as_ref().is_some_and(|st| st.size != offset) {
-        return Err(changed());
-    }
-    out.sync_all().map_err(|e| Failure::new("io", "The copy could not be flushed to the disk, so nothing was written.").with_detail(core::os_words(&e)))?;
-    drop(out);
-    let want = d.hex().ok_or_else(|| Failure::new("io", "SHA-256 failed, so nothing was written."))?;
-    // Read back as itself and compared: only a whole, checked copy takes the name.
-    match hash_at(to, OsStr::new(temp)) {
-        Some((h, n)) if h == want && n == offset => {}
-        _ => return Err(Failure::refused("The copy's bytes were not the kept version's, so it was removed and nothing was written.", "not_verified")),
-    }
-    rec.state = "copied".into();
-    rec.bytes = Some(offset);
-    rec.sha256 = Some(want);
-    save(rec).map_err(|e| Failure::new("io", "The restore's record could not be written, so the copy was removed and nothing was written.").with_state("unmarked").with_detail(at_words(&e)))?;
-    dev_pause(&s.paths.local_data, "restore-copied");
-    guard::rename_at(to, OsStr::new(temp), OsStr::new(name)).map_err(|e| match e {
-        AtError::Exists => core::path_refusal(&APP, "restored file", Path::new(name), guard::Refusal::Exists),
-        e => Failure::new("io", "The copy could not take its name, so it was removed and nothing was written.").with_detail(at_words(&e)),
-    })?;
-    Ok(offset)
+/// How long `restore --to` waits for a saved folder on the target's own share to open.
+const SHARE_LOOK: Duration = Duration::from_secs(5);
+
+/// The server and share of a `share_key` text (`\\srv\share\...`, lower case); None for a local one.
+fn share_root(key: &str) -> Option<(String, String)> {
+    let mut it = key.strip_prefix(r"\\")?.splitn(3, '\\');
+    let (srv, share) = (it.next()?, it.next()?);
+    (!srv.is_empty() && !share.is_empty()).then(|| (srv.to_string(), share.to_string()))
+}
+
+/// A saved folder's place (`place_key`), opened as itself on another thread, waited for at most
+/// `limit` (a server that does not answer is "unknown", the thread left to Windows' own timeout).
+fn key_within(c: Checked, limit: Duration) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(open_folder(&c).ok().and_then(|h| place_key(&h)));
+    });
+    rx.recv_timeout(limit).ok().flatten()
+}
+
+/// A saved folder on this PC's disks walked by the guard with its junctions judged (a folder saved
+/// through a junction onto a local disk), its place (`place_key`); None when the walk refuses it.
+fn walked_key(c: &Checked) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    let w = guard::walk(c, guard::WalkRules { junctions: true, ..guard::WalkRules::default() }).ok()?;
+    let h = w.folder()?;
+    lent_raw(h.as_raw_handle() as HANDLE, place_key)
+}
+
+/// A raw folder handle lent as an `H` for one call (it stays its owner's to close).
+fn lent_raw<T>(raw: HANDLE, g: impl FnOnce(&H) -> T) -> T {
+    let h = H(raw);
+    let r = g(&h);
+    std::mem::forget(h);
+    r
 }
 
 // ---------- background runs: `start run` on the family's run module (src/cli_runs.rs) ----------
@@ -5928,7 +6846,7 @@ fn plan_usable(q: &RunLine, s: &Services) -> Result<(), Failure> {
     match read_run_mark(&plans, &q.plan) {
         None => Ok(()),
         Some(m) if m.state == "refused" => Ok(()),
-        Some(m) if m.state == "claimed" || (m.state == "started" && m.owner_pid.is_some_and(|pid| (s.alive)(pid, m.owner_started))) => Err(Failure::new("busy", "Another run of this plan is going, so nothing was backed up.").with_state("running")),
+        Some(m) if m.state == "claimed" || ((m.state == "started" || m.state == "claiming") && m.owner_pid.is_some_and(|pid| (s.alive)(pid, m.owner_started))) => Err(Failure::new("busy", "Another run of this plan is going, so nothing was backed up.").with_state("running")),
         Some(m) if m.state == "done" => Err(Failure::refused("This plan was run already (a plan is run once, history has its record), so nothing was backed up; make a new plan.", "done")),
         Some(_) => Err(Failure::refused("This plan's run was interrupted (its process ended), and a plan is run once, so nothing was backed up; make a new plan.", "interrupted")),
     }

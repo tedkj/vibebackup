@@ -1,7 +1,8 @@
 // VibeBackup-cli.exe: VibeBackup's command line for scripts and AI agents (src/cli.rs). A console
 // program beside the window's exe, so every shell waits for it and reads its stdout; it never
-// makes a window, never runs a backup or restores a file, never takes a job's run lock or the
-// app's lock, and never changes the window's settings, jobs or files.
+// makes a window, runs a job only by `run <plan id>` through the tray's own run (taking that job's
+// run lock for the run's length, never the app's lock), and never changes the window's settings,
+// jobs or state.
 
 fn main() {
     // DLL hardening, first of all, as in the window's exe (VibeLink LINK-1): every DLL loaded from

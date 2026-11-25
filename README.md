@@ -62,25 +62,69 @@ when it would land in VibeBackup's own data folders, elevated also in Windows, P
 Startup folder, or when a file is already there (unless `--overwrite`). A refusal carries a word
 in `error.state`, never advice.
 
-It only reads, for now. It never runs a backup, restores a file, pauses, resumes or edits a job,
-and never answers a safety stop: Back up now, Run anyway and restoring stay in the window and the
-tray. It never opens, takes or even looks at a job's run lock or the app's lock, and holds no
-folder open longer than one listing, so the tray's schedule never waits for it. Whether a run is
-going only VibeBackup itself can tell (`running` is null); a run that left a file list without a
-record shows as `last_run: unfinished`.
+It backs up only by a ready plan, and then by the tray's own run. `plan <job>` changes nothing and
+saves a ready dry run under a `plan_id` (30 days); `run <plan id>` takes the job's own run lock
+(the tray then skips that job's beat and says it is busy; a run or restore of the tray's makes
+`run` busy), plans again and runs only when the new plan is the saved one row for row (else
+`changed`, with the rows that differ, and nothing done); each step is checked once more right
+before it acts. A plan is run once. Every file a run replaces or removes in the backup goes to
+the backup's old versions first, exactly as the tray's runs do, and the tray carries on from a
+command line's run (and the reverse): the same history line, file list, old versions and
+kept.txt. No undo: the old versions are the record, and `restore` saves a copy of one into a
+folder you name. It never changes a job, pauses or resumes one, and never answers a person's
+question: Run anyway after a safety stop, Use this folder anyway, the first run into a new or
+emptied folder, a run of a paused job, putting an old version back into the backup or into the
+source, and backing up a folder on a network share stay in the window and the tray
+(`needs_window`, `paused`). Whether the tray is running a job only VibeBackup itself can tell
+(`running` is null); a run that left a file list without a record shows as `last_run:
+unfinished`.
 
 | Command | What it does |
 |---|---|
 | `help` | Every command, option, default, example and result field |
 | `version` | The app, its version, the contract version (2) and `elevated` |
 | `jobs [--limit 100]` | The saved jobs and how each one stands: folders, mode, schedule, versions kept, paused, next run, the last run's result in code words (or that it did not finish); opens no source or destination; counts only in `summary` |
-| `plan <job> [--limit 200] [--max 110s]` | A dry run: what a run would copy, replace, set aside and rename now, with counts, sizes, the safety limit's verdict and the free space measured on the backup's drive; changes nothing |
-| `history <job> [--run <id>] [--limit 50]` | Past runs, newest first; with `--run`, that run's file list (failures first) |
+| `plan <job> [--limit 200] [--max 110s]` | A dry run: what a run would copy, replace, set aside and rename now, with counts, sizes, the safety limit's verdict and the free space measured on the backup's drive; changes nothing; a ready one gets a `plan_id`, else `not_ready` says why |
+| `run <plan id> [--max 110s] [--limit 200]` | Back up once by a ready plan, with the tray's own run (up to 10 minutes; longer with `start run`) |
+| `start run <plan id> [--max 24h]`, `status <run id>`, `stop <run id>`, `runs` | The same run in the background, its progress, the tray's Cancel for it, the runs of the last 30 days |
+| `history <job> [--run <id>] [--limit 50]` | Past runs, newest first, and the command line's own runs and restores (a killed one settled by what is on the disk); with `--run`, that run's file list (failures first) |
 | `versions <job> [--find <text>] [--limit 200] [--max 110s]` | The old versions in the backup, newest first; `--find` is plain text matched in the file name, letter case ignored |
+| `restore <job> <path> --run <id> --to <folder> [--max 110s]` | A copy of one old version (its path and run exactly as `versions` lists them) saved new into a folder on this PC, under its own name, checked byte for byte; never over a file there, never into a job's source or backup |
 
-A job is named by its name or its id, as the window lists it: no command takes a folder. Its
-folders come from what you saved in the window, so a backup on a network share is read there
-because you saved it (Windows finds that server by its name, so a one-label name may go out by
+Every file operation of a command line's run goes by handle, never by path: the tray's own run is
+handed the command line's operations, which open each folder step by step as itself from the
+folders the run holds, refuse a link or a file in a folder's place (that step fails,
+`link_in_way`, and nothing is written through it), read a source file only through a handle proved
+to be the plan's file (its file id, size and time) before a byte is read, write each copy to the
+run's own temporary name inside the held backup folder (with its other data streams, such as a
+download's mark, and its extended attributes, as the tray's copy keeps them) and rename it into
+place, move every replaced or removed file into the old versions folder by folder (and find it
+there before the step counts), and write the history line and file list through the job's own data
+folder. The command line never empties a backup: whatever the job's safety limit says, a source
+with no file while the backup would lose files, a run that would move every file of the backup to
+old versions, and (with the job's limit off) a run that would remove more than half of the
+backup's files, are left to the window (`safety_stop`; `safety.command_line_stop` says which).
+kept.txt lines that are not paths inside the backup refuse the plan (`kept_list_bad`). Old
+versions and old file lists are pruned by the tray's next run, and a file Windows keeps encrypted
+is copied only by the tray (so it stays encrypted): `plan` lists such files as
+`not_for_command_line`, never as a failure.
+
+While `run` runs it holds the job's run lock, its source folder (with one entry in it, so it can be
+neither renamed nor emptied), the backup folder, its `.vibebackup` folder and marker, each opened
+with no delete sharing: none of them, and no folder above them, can be renamed or swapped for a
+link until the run ends, and both folders are proved to be the held ones before every step and
+about every half second during a long copy (else the run stops: `partial`, `side_changed`). A
+link inside a folder is never listed, read or written through; one put in a folder's place during
+the run leaves that folder's steps as `changed`. A killed run needs no repair: the next plan
+compares afresh, and an unfinished copy of the job's own goes to old versions, never deleted.
+`restore` writes a pending record first, then a temporary `~vb<12 hex>.tmp` made new inside the
+`--to` folder (held open), checked, then renamed to its name without replacing anything; a killed
+restore can leave that temporary file (history names it).
+
+A job is named by its name or its id, as the window lists it: no command takes a job's folder
+(the one folder an argument names is `restore`'s `--to`, on this PC's own disks). Its folders come
+from what you saved in the window, so a backup on a network share is read there by `plan` and
+`versions` because you saved it (`run` and `restore` open no share this round) (Windows finds that server by its name, so a one-label name may go out by
 LLMNR or mDNS to the whole local network, or as a NetBIOS query); a share on this PC itself
 (`\\localhost`, `\\127.0.0.1`) is never opened. A backup folder counts only when it carries this
 job's marker: an empty, missing, unmarked or other job's folder is refused (`empty`,
@@ -161,9 +205,53 @@ A real run against a test job (its paths shortened), trimmed where it says `...`
 }
 ```
 
+And the run of a ready plan (its paths shortened), trimmed where it says `...`:
+
+```text
+> VibeBackup-cli.exe run 001795607063937-64176
+{
+  "app": "vibebackup",
+  ...
+  "command": "run",
+  "ok": true,
+  "result": {
+    "summary": "Live: 4 copied, 3 moved to old versions. Every file it replaced or removed was kept as an old version first.",
+    "plan": "001795607063937-64176",
+    "job": {
+      "id": "b0b0b0b0b0b0",
+      "name": "Live"
+    },
+    "run_id": "2026-11-25_124424",
+    "result": "ok",
+    "message_code": "none",
+    "counts": {
+      "copied": 4,
+      "new": 3,
+      "changed": 1,
+      "removed": 3,
+      "versioned": 4,
+      ...
+    },
+    "rows": {
+      "planned": 8,
+      "changed": 0,
+      "failed": 0,
+      "not_reached": 0
+    },
+    "items": [],
+    ...
+    "versions_folder": "D:\\Backup\\.vibebackup\\versions\\2026-11-25_124424",
+    "stopped": null,
+    "elapsed_ms": 120
+  }
+}
+```
+
 It never opens a window or a dialog, never asks for administrator rights, never changes the
-window's settings, jobs or files, never starts a program and never checks for updates.
-`VibeBackup.exe` itself is unchanged.
+window's settings, jobs or state, never takes the app's own lock (only a job's run lock, for its
+own run), never starts a program other than its own background copy (`start run`) and never
+checks for updates. `VibeBackup.exe` itself is unchanged; the engine gained two hooks only the
+command line sets (a step check and a listing of its own).
 
 ## Download
 

@@ -90,6 +90,21 @@ pub fn append(dir: &Path, r: &Record) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The history file's bytes with `r` appended, exactly as `append` leaves the file (cut back to
+/// its newest `KEEP_RUNS` lines once it passes `TRIM_AT`), for a caller that writes the file
+/// itself (VibeBackup-cli.exe, by handle, under the job's run lock). The tray uses `append`.
+pub fn with_record(old: &[u8], r: &Record) -> Vec<u8> {
+    let mut b = old.to_vec();
+    b.extend(serde_json::to_vec(r).unwrap());
+    b.push(b'\n');
+    if b.len() as u64 > TRIM_AT {
+        let t = String::from_utf8_lossy(&b);
+        let lines: Vec<&str> = t.lines().collect();
+        return (lines[lines.len().saturating_sub(KEEP_RUNS)..].join("\n") + "\n").into_bytes();
+    }
+    b
+}
+
 /// The runs, oldest first. A damaged line (a crash mid-write) is skipped, not fatal.
 pub fn load(dir: &Path) -> Vec<Record> {
     try_load(dir).unwrap_or_default()
@@ -170,6 +185,12 @@ impl ListWriter {
         let path = list_file(dir, run_id);
         let out = path.parent().and_then(|p| std::fs::create_dir_all(p).ok()).and_then(|_| std::fs::File::create(&path).ok()).map(std::io::BufWriter::new);
         ListWriter { out }
+    }
+
+    /// A file list written into a file the caller made (VibeBackup-cli.exe makes it by handle in
+    /// the job's held data folder); None: no list is written, as when `create` cannot make one.
+    pub fn on(file: Option<std::fs::File>) -> ListWriter {
+        ListWriter { out: file.map(std::io::BufWriter::new) }
     }
 
     pub fn add(&mut self, kind: Kind, path: &str, bytes: u64, note: &str) {

@@ -45,6 +45,82 @@ pub struct Live {
 /// before the tidy-up (with "").
 pub type Hook = Box<dyn Fn(&str) + Send + Sync>;
 
+/// Asked right before a step acts, with the step: true goes on; false leaves THIS step undone
+/// (its file list says so: `CHANGED_NOTE`) and goes on with the next. The window sets none
+/// (VibeBackup-cli.exe checks there that each step is one of the plan it saved, on the very files
+/// that plan saw, and that the run's two folders are still the ones it holds).
+pub type StepCheck = Box<dyn Fn(&Op) -> bool + Send + Sync>;
+
+/// Which of a run's two trees a listing is of (`ListFn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Source,
+    Backup,
+}
+
+/// Lists one folder of a run's tree (by its path from the tree's root) in place of the disk's own
+/// listing (`FsLister`). The window sets none (VibeBackup-cli.exe lists both trees without ever
+/// following a link, each folder opened step by step from the folder it holds).
+pub type ListFn = Box<dyn Fn(Side, &str) -> std::io::Result<Vec<Item>> + Send + Sync>;
+
+/// Why a step the step check refused was left (the run's file list).
+pub const CHANGED_NOTE: &str = "changed since the plan; looked at again at the next run";
+
+/// What an entry of a run's tree is, as `StepOps::look` sees it (as itself, never followed): the
+/// facts the steps judge by path otherwise (`symlink_metadata`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    pub dir: bool,
+    pub link: bool,
+    pub file: bool,
+    pub size: u64,
+    /// Last write time, FILETIME ticks.
+    pub mtime: u64,
+}
+
+/// A run's file operations done by the caller instead of by path (VibeBackup-cli.exe does each by
+/// handle, through the folders it holds, never following a link). The tray sets none: with
+/// `Control::ops` None every line of the run is as it was. With it set, the run asks the caller
+/// for everything it would otherwise open, look at, make, move or write by path: the run's id,
+/// whether its two folders are there, kept.txt, each step's looks and changes, and its own history
+/// line and file list; the checks the caller made before (both folders, their overlap, the
+/// destination's marker and store) are not made again by path, and old versions and old file
+/// lists are not pruned (that stays with the tray's next run).
+pub trait StepOps: Send + Sync {
+    /// The run's id by `versions::fresh_run_id`'s rule, the looks done by the caller.
+    fn fresh_run_id(&self, zone: &dyn Zone, start: i64) -> String;
+    /// kept.txt's paths, judged and read by the caller.
+    fn kept(&self) -> Vec<String>;
+    /// Whether the source or the backup folder is still there (and still the one the caller holds).
+    fn there(&self, side: Side) -> bool;
+    /// The entry `rel` of a tree, as itself; Ok(None) when it (or a folder above it) is not there.
+    fn look(&self, side: Side, rel: &str) -> std::io::Result<Option<Look>>;
+    /// Move the backup's `rel` into this run's old versions (`versions\<run id>\<rel>`, ` (2)` and on
+    /// when taken), checked there before it returns.
+    fn set_aside(&self, run_id: &str, rel: &str) -> std::io::Result<()>;
+    /// Rename the backup's `from` to `to` (one folder), never over anything.
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()>;
+    /// Make the backup's folder `rel` (AlreadyExists when a plain folder is there) with the source
+    /// folder's hidden, system and not-indexed attributes.
+    fn make_dir(&self, rel: &str) -> std::io::Result<()>;
+    /// Copy the source's file `rel` into the backup's `tmp_rel`, made new (NotFound: the source file
+    /// is gone); `cancel` stops it, `progress` hears the bytes done.
+    fn copy(&self, rel: &str, tmp_rel: &str, cancel: &AtomicI32, progress: &dyn Fn(u64)) -> std::io::Result<()>;
+    /// Delete the backup's temp copy `tmp_rel` (the run's own name only).
+    fn remove_temp(&self, tmp_rel: &str);
+    /// Stamp the backup's temp copy's modified time.
+    fn set_mtime(&self, tmp_rel: &str, ticks: u64) -> std::io::Result<()>;
+    /// `versions::into_place` for the backup's `rel`: what is there set aside first (`set_aside`), the
+    /// temp copy renamed into place, what was set aside put back if that fails.
+    fn put_in_place(&self, run_id: &str, rel: &str, tmp_rel: &str) -> Result<bool, (std::io::Error, &'static str)>;
+    /// `copy::encrypted` of the backup's `rel`.
+    fn encrypted(&self, rel: &str) -> bool;
+    /// `history::append` of the run's record.
+    fn append(&self, rec: &Record) -> std::io::Result<()>;
+    /// The run's file list, made new (`history::ListWriter::on`); None: none is written.
+    fn list_file(&self, run_id: &str) -> Option<std::fs::File>;
+}
+
 /// Shared between the run and the app: cancel, and the live numbers.
 #[derive(Default)]
 pub struct Control {
@@ -54,6 +130,12 @@ pub struct Control {
     pub before_step: Option<Hook>,
     pub during_copy: Option<Hook>,
     pub before_tidy: Option<Hook>,
+    /// See `StepCheck`; None (the window): every step goes on as before.
+    pub check_step: Option<StepCheck>,
+    /// See `ListFn`; None (the window): the disk's own listing.
+    pub list_with: Option<ListFn>,
+    /// See `StepOps`; None (the window): every file operation by path, as before.
+    pub ops: Option<Box<dyn StepOps>>,
 }
 
 impl Control {
@@ -96,10 +178,12 @@ pub struct Output {
     pub claimed: bool,
 }
 
-/// Lists like `FsLister`, counting what it sees, and gives up once the run is cancelled.
+/// Lists like `FsLister` (or the caller's `Control::list_with`), counting what it sees, and gives
+/// up once the run is cancelled.
 struct Counting<'a> {
     inner: FsLister,
     ctl: &'a Control,
+    side: Side,
 }
 
 impl Lister for Counting<'_> {
@@ -107,7 +191,10 @@ impl Lister for Counting<'_> {
         if self.ctl.cancelled() {
             return Err(std::io::Error::from_raw_os_error(copy::ERROR_REQUEST_ABORTED));
         }
-        let v = self.inner.list(rel)?;
+        let v = match &self.ctl.list_with {
+            Some(f) => f(self.side, rel)?,
+            None => self.inner.list(rel)?,
+        };
         self.ctl.set(|l| l.scanned += v.len() as u64);
         Ok(v)
     }
@@ -132,8 +219,8 @@ pub fn dry_run(job: &Job, ctl: &Control) -> Result<Plan, String> {
     // What was in a folder taken over stays (FS3), in the dry run too.
     let adopting = job.adopt && matches!(state, DestState::Foreign(_) | DestState::NotEmpty);
     let opt = Options { mode: job.mode, exclusions: &ex, hour_tolerance: job.hour_tolerance, token: &token, legacy_temps: dst_exists && adopts, list_theirs: adopting };
-    let src = Counting { inner: FsLister::new(&job.source), ctl };
-    let dst = Counting { inner: FsLister::new(&job.dest), ctl };
+    let src = Counting { inner: FsLister::new(&job.source), ctl, side: Side::Source };
+    let dst = Counting { inner: FsLister::new(&job.dest), ctl, side: Side::Backup };
     let mut p = plan::plan(&src, &dst, dst_exists, &opt);
     if ctl.cancelled() {
         return Err("Cancelled".into());
@@ -176,7 +263,11 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
         rec.end = rec.start + t0.elapsed().as_secs() as i64;
         // The history is how a job stands after a restart: a run whose line could not be
         // written half-failed, and is a warning, not green.
-        if let Err(e) = history::append(req.data, &rec) {
+        let appended = match &ctl.ops {
+            Some(o) => o.append(&rec),
+            None => history::append(req.data, &rec),
+        };
+        if let Err(e) = appended {
             if rec.result == Outcome::Ok {
                 rec.result = Outcome::Warnings;
             }
@@ -192,22 +283,30 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
     };
 
     // ---- both ends there, and the destination ours ----
-    for end in [&job.source, &job.dest] {
+    // (With `ops` the caller has proved both folders, holds them and answers for them.)
+    for end in [&job.source, &job.dest].into_iter().filter(|_| ctl.ops.is_none()) {
         if !reachable(end) {
             out.waiting = Some(root_of(end));
             return out;
         }
     }
     // Both ends answer now, so looking for a free id costs nothing on a dead host.
-    let id = versions::fresh_run_id(&job.dest, req.data, req.zone, req.start);
+    let id = match &ctl.ops {
+        Some(o) => o.fresh_run_id(req.zone, req.start),
+        None => versions::fresh_run_id(&job.dest, req.data, req.zone, req.start),
+    };
     rec.id = id.clone();
-    if !long(&job.source).is_dir() {
+    let source_there = match &ctl.ops {
+        Some(o) => o.there(Side::Source),
+        None => long(&job.source).is_dir(),
+    };
+    if !source_there {
         fail(rec, missing_source(job), &mut out);
         return out;
     }
     // Looked at again right before anything is written (a junction or a drive letter may point
     // elsewhere since the form looked).
-    if let Some(o) = crate::job::overlap(&job.source, &job.dest) {
+    if let Some(o) = ctl.ops.is_none().then(|| crate::job::overlap(&job.source, &job.dest)).flatten() {
         if let Some(root) = wait_instead(o, [&job.source, &job.dest], &crate::scan::opens) {
             out.waiting = Some(root);
             return out;
@@ -217,11 +316,12 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
     }
     // The store is the app's own: one that is a link (planted beside a marker with this job's
     // id) is never written, set aside into or pruned through (IN-VibeBackup-1).
-    if let Some(link) = versions::linked_store(&job.dest) {
+    if let Some(link) = ctl.ops.is_none().then(|| versions::linked_store(&job.dest)).flatten() {
         fail(rec, format!("Cannot use {}: {}. Nothing was changed.", job.dest.display(), versions::linked_error(&link)), &mut out);
         return out;
     }
-    let state = dest_state(&job.dest, &job.id);
+    // (With `ops` the caller has proved the destination this job's, its marker adopted.)
+    let state = if ctl.ops.is_some() { DestState::Ours } else { dest_state(&job.dest, &job.id) };
     // "Use this folder anyway" on a folder that has files (FS3): what is in it is not this job's.
     let adopting = job.adopt && matches!(state, DestState::Foreign(_) | DestState::NotEmpty);
     let claim = match state {
@@ -272,7 +372,7 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
     // marker proving it this job's (and marks it adopted): both once the plan is made and what
     // was already there is on record (FS3). Only in this run is an older build's untokenized
     // `x.vbtmp` a leftover (Mirror mode; a removal, listed).
-    let older = if claim { None } else { jobs::read_marker(&job.dest).filter(|m| !m.adopted) };
+    let older = if claim || ctl.ops.is_some() { None } else { jobs::read_marker(&job.dest).filter(|m| !m.adopted) };
 
     // ---- the plan, and the safety limit ----
     ctl.set(|l| l.phase = Phase::Comparing);
@@ -280,8 +380,8 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
     let token = plan::temp_token(&job.id);
     let opt = Options { mode: job.mode, exclusions: &ex, hour_tolerance: job.hour_tolerance, token: &token, legacy_temps: claim || older.is_some(), list_theirs: adopting };
     let mut p = {
-        let src = Counting { inner: FsLister::new(&job.source), ctl };
-        let dst = Counting { inner: FsLister::new(&job.dest), ctl };
+        let src = Counting { inner: FsLister::new(&job.source), ctl, side: Side::Source };
+        let dst = Counting { inner: FsLister::new(&job.dest), ctl, side: Side::Backup };
         plan::plan(&src, &dst, true, &opt)
     };
     if ctl.cancelled() {
@@ -296,7 +396,7 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
     }
     // FS3: what the folder held before this job took it over is never removed, replaced or
     // renamed. Put on record before the marker: a run cut short after it never forgets it.
-    let kept = match kept_for(&job.dest, &p, adopting) {
+    let kept = match ctl.ops.as_ref().map(|o| o.kept()).map(Ok).unwrap_or_else(|| kept_for(&job.dest, &p, adopting)) {
         Ok(k) => k,
         Err(why) => {
             fail(rec, why, &mut out);
@@ -323,7 +423,10 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
     }
 
     // ---- do it ----
-    let mut list = ListWriter::create(req.data, &id);
+    let mut list = match &ctl.ops {
+        Some(o) => ListWriter::on(o.list_file(&id)),
+        None => ListWriter::create(req.data, &id),
+    };
     for (rel, why) in &p.problems {
         rec.fail(rel, why.clone());
         list.add(LineKind::Failed, rel, 0, why);
@@ -377,7 +480,7 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
             // Only a drive or share that went is waited for. A source folder gone from a drive
             // that is there is a failure (moved or deleted), worded as the next run's check words
             // it: one problem, one balloon.
-            if reachable(&job.source) {
+            if ctl.ops.is_some() || reachable(&job.source) {
                 rec.message = missing_source(job);
             } else {
                 rec.message = format!("Lost {} during the run; it is tried again when it is back.", job.source.display());
@@ -401,7 +504,8 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
     finish(rec, &mut out);
 
     // ---- tidy ----
-    if tidies(&stop) {
+    // (Not with `ops`: old versions and file lists are pruned by the tray's next run.)
+    if tidies(&stop) && ctl.ops.is_none() {
         ctl.set(|l| l.phase = Phase::Tidying);
         if let Some(h) = &ctl.before_tidy {
             h("");
@@ -616,7 +720,26 @@ impl Exec<'_> {
     }
 
     fn source_there(&self) -> bool {
-        long(&self.req.job.source).is_dir()
+        match &self.ctl.ops {
+            Some(o) => o.there(Side::Source),
+            None => long(&self.req.job.source).is_dir(),
+        }
+    }
+
+    /// The backup folder is still there (`Control::ops` answers when it is set).
+    fn dest_there(&self) -> bool {
+        match &self.ctl.ops {
+            Some(o) => o.there(Side::Backup),
+            None => long(self.dest).is_dir(),
+        }
+    }
+
+    /// `versions::set_aside`, or the caller's (`Control::ops`).
+    fn set_aside(&self, rel: &str) -> std::io::Result<()> {
+        match &self.ctl.ops {
+            Some(o) => o.set_aside(self.id, rel),
+            None => versions::set_aside(self.dest, self.id, rel).map(|_| ()),
+        }
     }
 
     /// A step failed: note it, and stop the run if the reason is one every later step shares.
@@ -625,7 +748,7 @@ impl Exec<'_> {
             self.stop = Some(Stop::Cancelled);
             return;
         }
-        if !long(self.dest).is_dir() {
+        if !self.dest_there() {
             self.stop = Some(Stop::Lost);
             return;
         }
@@ -652,20 +775,39 @@ impl Exec<'_> {
         if let Some(h) = &self.ctl.before_step {
             h(rel);
         }
+        // The caller's step check (never the window's: it sets none): a step it refuses is left as
+        // it is, and the run goes on with the next. One that stopped the run while it ran (a
+        // folder of the run that is not the one held) leaves this step untaken too.
+        if let Some(check) = &self.ctl.check_step {
+            if !check(op) {
+                self.list.add(LineKind::Skipped, rel, 0, CHANGED_NOTE);
+                return;
+            }
+            if self.stopped() {
+                return;
+            }
+        }
         match op {
             // Ours by its token, and still never deleted outright: it goes with the run's old
             // versions (pruned with them).
             Op::CleanTemp { rel } => {
-                let _ = versions::set_aside(self.dest, self.id, rel);
+                let _ = self.set_aside(rel);
             }
-            Op::Rename { from, to } => match copy::rename(&self.at(from), &self.at(to)) {
+            Op::Rename { from, to } => match self.ctl.ops.as_ref().map_or_else(|| copy::rename(&self.at(from), &self.at(to)), |o| o.rename(from, to)) {
                 Ok(()) => self.list.add(LineKind::Renamed, to, 0, from),
                 Err(e) => self.failed(to, &e, "Could not rename it in the backup"),
             },
-            Op::MkDir { rel } => match std::fs::create_dir(self.at(rel)) {
-                Ok(()) => copy::copy_dir_attributes(&long(&self.req.job.source.join(rel)), &self.at(rel)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => self.failed(rel, &e, "Could not make the folder"),
+            Op::MkDir { rel } => match &self.ctl.ops {
+                Some(o) => match o.make_dir(rel) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => self.failed(rel, &e, "Could not make the folder"),
+                },
+                None => match std::fs::create_dir(self.at(rel)) {
+                    Ok(()) => copy::copy_dir_attributes(&long(&self.req.job.source.join(rel)), &self.at(rel)),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => self.failed(rel, &e, "Could not make the folder"),
+                },
             },
             Op::Remove { rel, dir, files, bytes, mtime, conflict } => match self.still_to_remove(rel, *dir, *bytes, *mtime, *conflict) {
                 Ok(true) => self.remove(rel, *files, *bytes, if *dir { "folder" } else { "" }),
@@ -713,12 +855,16 @@ impl Exec<'_> {
     /// next run compares again.
     fn still_to_remove(&mut self, rel: &str, dir: bool, size: u64, mtime: u64, conflict: bool) -> Result<bool, (std::io::Error, &'static str)> {
         use std::os::windows::fs::MetadataExt;
-        match std::fs::symlink_metadata(self.at(rel)) {
+        let backup = match &self.ctl.ops {
+            Some(o) => o.look(Side::Backup, rel).and_then(|l| l.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))),
+            None => std::fs::symlink_metadata(self.at(rel)).map(|m| Look { dir: m.is_dir(), link: m.file_type().is_symlink(), file: m.is_file(), size: m.file_size(), mtime: m.last_write_time() }),
+        };
+        match backup {
             // Already gone from the backup: `remove` tells that from the backup itself going.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
             Err(e) => return Err((e, "Could not look at it in the backup; left as it is")),
             Ok(m) => {
-                let same = if dir { m.is_dir() && !m.file_type().is_symlink() } else { m.is_file() && m.file_size() == size && m.last_write_time() == mtime };
+                let same = if dir { m.dir && !m.link } else { m.file && m.size == size && m.mtime == mtime };
                 if !same {
                     self.list.add(LineKind::Skipped, rel, 0, "changed in the backup since the compare; looked at again at the next run");
                     return Ok(false);
@@ -726,7 +872,11 @@ impl Exec<'_> {
             }
         }
         if !conflict {
-            match std::fs::symlink_metadata(long(&self.req.job.source.join(rel))) {
+            let source = match &self.ctl.ops {
+                Some(o) => o.look(Side::Source, rel).and_then(|l| l.map(|_| ()).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))),
+                None => std::fs::symlink_metadata(long(&self.req.job.source.join(rel))).map(|_| ()),
+            };
+            match source {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err((e, "Could not look at it in the source; left in the backup")),
                 Ok(_) => {
@@ -739,14 +889,14 @@ impl Exec<'_> {
     }
 
     fn remove(&mut self, rel: &str, files: u64, bytes: u64, note: &str) {
-        match versions::set_aside(self.dest, self.id, rel) {
-            Ok(_) => {
+        match self.set_aside(rel) {
+            Ok(()) => {
                 self.rec.removed += files;
                 self.rec.versioned += files;
                 self.list.add(LineKind::Removed, rel, bytes, note);
             }
             // Already gone from the backup; but if the backup itself went, that is a stop.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && long(self.dest).is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.dest_there() => {}
             Err(e) => self.failed(rel, &e, "Could not move it to old versions"),
         }
     }
@@ -758,16 +908,29 @@ impl Exec<'_> {
         let tmp = self.at(&tmp_rel);
         // Something already there (a crash's leftover, or a file that happens to have the name)
         // goes to old versions, never away.
-        if std::fs::symlink_metadata(&tmp).is_ok()
-            && let Err(e) = versions::set_aside(self.dest, self.id, &tmp_rel)
-        {
+        let tmp_there = match &self.ctl.ops {
+            Some(o) => matches!(o.look(Side::Backup, &tmp_rel), Ok(Some(_))),
+            None => std::fs::symlink_metadata(&tmp).is_ok(),
+        };
+        if tmp_there && let Err(e) = self.set_aside(&tmp_rel) {
             return Err((e, "Could not move an old temp copy to old versions"));
         }
         let ctl = self.ctl;
         let base = self.bytes_base;
         let mut attempt = 0;
+        // The source's size and time (as itself), by path or by the caller (`Control::ops`).
+        let stat_src = || match &ctl.ops {
+            Some(o) => o.look(Side::Source, rel).and_then(|l| l.map(|l| (l.size, l.mtime)).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))),
+            None => copy::stat(&src),
+        };
+        let remove_tmp = || match &ctl.ops {
+            Some(o) => o.remove_temp(&tmp_rel),
+            None => {
+                let _ = copy::remove_file(&tmp);
+            }
+        };
         let stamp = loop {
-            let before = match copy::stat(&src) {
+            let before = match stat_src() {
                 Ok(s) => s,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
                 Err(e) => return Err((e, "")),
@@ -781,35 +944,51 @@ impl Exec<'_> {
                     h(rel);
                 }
             };
-            if let Err(e) = copy::copy_file(&src, &tmp, &ctl.cancel, &progress) {
-                let _ = copy::remove_file(&tmp);
-                if e.kind() == std::io::ErrorKind::NotFound && !src.exists() {
+            let copied = match &ctl.ops {
+                Some(o) => o.copy(rel, &tmp_rel, &ctl.cancel, &progress),
+                None => copy::copy_file(&src, &tmp, &ctl.cancel, &progress),
+            };
+            if let Err(e) = copied {
+                remove_tmp();
+                let gone = match &ctl.ops {
+                    Some(o) => matches!(o.look(Side::Source, rel), Ok(None)),
+                    None => !src.exists(),
+                };
+                if e.kind() == std::io::ErrorKind::NotFound && gone {
                     return Ok(false);
                 }
                 return Err((e, ""));
             }
-            let after = copy::stat(&src).unwrap_or((u64::MAX, 0));
+            let after = stat_src().unwrap_or((u64::MAX, 0));
             if after == before {
                 break after.1;
             }
             // Written to while it was copied: the copy may be torn. Once more, then give up and
             // leave the backup's copy as it was.
-            let _ = copy::remove_file(&tmp);
+            remove_tmp();
             attempt += 1;
             if attempt == 2 {
                 return Err((std::io::Error::other("it kept changing while it was copied; tried again at the next run"), "Not copied"));
             }
         };
         let fail = |e: std::io::Error, what: &'static str| {
-            let _ = copy::remove_file(&tmp);
+            remove_tmp();
             Err((e, what))
         };
-        if let Err(e) = copy::set_mtime(&tmp, stamp) {
+        let stamped = match &self.ctl.ops {
+            Some(o) => o.set_mtime(&tmp_rel, stamp),
+            None => copy::set_mtime(&tmp, stamp),
+        };
+        if let Err(e) = stamped {
             return fail(e, "Could not set its time");
         }
         // The old copy (or a folder in the way) goes to versions now, not before: if the new
         // copy had failed, it would still be in place; if the rename fails, it is put back.
-        match versions::into_place(self.dest, self.id, rel, &tmp) {
+        let placed = match &self.ctl.ops {
+            Some(o) => o.put_in_place(self.id, rel, &tmp_rel),
+            None => versions::into_place(self.dest, self.id, rel, &tmp),
+        };
+        match placed {
             Ok(aside) => {
                 if aside {
                     self.rec.versioned += match change {
@@ -821,7 +1000,7 @@ impl Exec<'_> {
                     }
                 }
                 // X15WFS-6: said once in the run's summary (`summary`); the copy is not changed.
-                if copy::encrypted(&self.at(rel)) {
+                if self.ctl.ops.as_ref().map_or_else(|| copy::encrypted(&self.at(rel)), |o| o.encrypted(rel)) {
                     self.rec.encrypted += 1;
                 }
                 Ok(true)

@@ -123,7 +123,8 @@ compares afresh, and an unfinished copy of the job's own goes to old versions, n
 `restore` writes a pending record first, then a temporary file made new inside the folder (held
 open), checked, then the file in its place renamed aside (or set aside into old versions) and the
 copy renamed to its name without replacing anything; a killed restore can leave that temporary
-file (history names it).
+file (history names it). A file comes back under its own name, also one Windows treats specially
+(a shortcut, `desktop.ini`), as the window's Save as gives it back.
 
 A job is named by its name or its id, as the window lists it: no command takes a job's folder
 (the one folder an argument names is `restore`'s `--to`). Its folders come from what you saved in

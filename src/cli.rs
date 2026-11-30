@@ -65,8 +65,8 @@
 // Core's `Failure` is the error of every step here (some 180 bytes), handed straight up to core.
 #![allow(clippy::result_large_err)]
 
-use crate::cli_core::{self as core, Arg, Call, Cmd, Def, Failure, J, Opt, Outcome, Type, Usage};
-use crate::cli_guard::{self as guard, AtError, Checked, Places, Probe, Protected, ReadRefusal};
+use crate::cli_core::{self as core, Arg, Call, Cmd, Def, Failure, J, Opt, Outcome, PROFILE_OFF_PC, Type, Usage};
+use crate::cli_guard::{self as guard, AtError, Checked, Places, Probe, ReadRefusal};
 use crate::cli_runs;
 use crate::exclude::{Exclusions, fold};
 use crate::history::Record;
@@ -326,9 +326,9 @@ const RESTORE: Cmd = Cmd {
     ],
     options: &[
         Opt::value("--run", Type::Text("run id"), Def::None, "The run that kept that version, as versions lists it: YYYY-MM-DD_HHMMSS. Needed."),
-        Opt::value("--to", Type::Path, Def::None, "The folder the copy goes into, one that is there: on this PC's disks (no symbolic link at it or on the way to it; a junction onto a folder of a local disk is judged by where it leads), on a mapped drive, or on the network share a saved job is on; not inside VibeBackup's own folders and not inside a job's backup folder (--into-backup is the way back into a backup). Into a job's source folder the file there now is renamed beside it first, as the window does."),
+        Opt::value("--to", Type::Path, Def::None, "The folder the copy goes into, one that is there: on this PC's disks (no symbolic link at it or on the way to it; a junction onto a folder of a local disk is judged by where it leads), on a mapped drive, or on the network share a saved job is on; not inside VibeBackup's own folders and not inside a job's backup folder (--into-backup is the way back into a backup). Into a job's source folder the file there now is renamed beside it first, as the window does. The file comes back under its own name, also one Windows treats specially (a shortcut, desktop.ini), as the window's Save as gives it back."),
         Opt::flag("--into-backup", "Put the version back at its place in the job's backup, as the window's Restore: under the job's run lock, the version copied to the job's own temporary name first, then the backup's file there now set aside as an old version (versions lists it under this restore's own run id), then the copy put in its place; a failure puts the set-aside file back."),
-        Opt::value("--as", Type::Text("file name"), Def::None, "With --to: save the copy under this name instead of the file's own (one name: no folder, no colon; no device or shell name)."),
+        Opt::value("--as", Type::Text("file name"), Def::None, "With --to: save the copy under this name instead of the file's own (one name: no folder, no colon; no device name)."),
         Opt::flag("--replace", "With --to: a file of that name in the folder is renamed beside it first (name (before restore).ext, the first free one), never lost, and the copy takes the name; without it such a file is refused (exists), except in a job's source folder, where the window renames it aside too."),
         Opt::value("--max", Type::Duration { min_ms: 1000, max_ms: core::DAY_MS }, Def::Text("110s"), "The longest the copy may take, 1s to 24h (give a --max shorter than the time you wait for the answer): past it nothing is written (the part copied is removed) and it answers refused (state time_limit)."),
     ],
@@ -570,7 +570,7 @@ fn saved<'a>(jobs: &[Job], s: &'a Services) -> Saved<'a> {
 
 /// The app's own folders, as the window has them (`host::paths_unverified`: named without Windows
 /// checking them, so a profile redirected to a share is never contacted to find them; their text
-/// is judged where they are used, `protected_with`, `on_this_pc`), or a dev home's in a dev-hooks
+/// is judged where they are used: the guard's `protected_on_pc`), or a dev home's in a dev-hooks
 /// build with VIBEBACKUP_DEV_HOME set, exactly as the window's `main` takes it
 /// (`host::dev_overrides`).
 pub fn folders() -> crate::host::Paths {
@@ -792,14 +792,13 @@ pub fn run(args: Vec<OsString>, services: impl FnOnce() -> Services) -> i32 {
 /// same document on every outcome but a wrong line and a refused `--out`.
 pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
     let write: &core::Writer = &*s.write;
-    // The own folders not on this PC are never opened; an output into one is refused by its text.
-    let (protected, off_pc) = protected_with(vec![s.paths.config.clone(), s.paths.local_data.clone()], s.protect_system);
-    if !off_pc.is_empty()
-        && let Some(refused) = off_pc_refusal(args, s, &protected, &off_pc, &dos_target)
-    {
+    // The own folders not on this PC are never opened; an output into one is refused by its text
+    // (the guard's `protected_on_pc` and core's `off_pc_refusal`).
+    let (protected, off_pc) = guard::protected_on_pc(&[s.paths.config.clone(), s.paths.local_data.clone()], s.protect_system);
+    let world = core::World { places: s, probe: &*s.probe, write, protected, elevated: s.elevated, cwd: s.cwd.clone() };
+    if let Some(refused) = core::off_pc_refusal(&APP, args, &world, &off_pc) {
         return refused;
     }
-    let world = core::World { places: s, probe: &*s.probe, write, protected, elevated: s.elevated, cwd: s.cwd.clone() };
     let prepare = |p: &core::Parsed| {
         // Live checks only: a panic on purpose, to see the hook answer (pe.rs). Never in a shipped
         // build.
@@ -855,145 +854,6 @@ fn into_outcome(r: Result<J, Failure>) -> Outcome<J> {
     }
 }
 
-// ---------- the app's own folders, judged by their text ----------
-
-/// Why a command that needs VibeBackup's own folders did nothing: one of them is not on this PC
-/// (this user's profile is kept on a server, also through a drive letter mapped to it), and
-/// nothing there is opened.
-pub const PROFILE_OFF_PC: &str = "profile_off_pc";
-
-/// No server at all, not even a mapped one: the app's own folders are judged as if none were
-/// known, so one on a share is refused by its text, never contacted (a drive letter mapped to a
-/// share passes the text and is refused by the guard's walk, which asks Windows' drive table,
-/// never the share).
-struct NoServer;
-
-impl Places for NoServer {
-    fn remembered(&self) -> Vec<String> {
-        Vec::new()
-    }
-    fn connected(&self) -> Vec<String> {
-        Vec::new()
-    }
-}
-
-/// Whether one of the app's own folders is on this PC, nothing contacted: its text by the path
-/// rule with no server known, then the guard's walk from the drive down (a junction onto a folder
-/// of a local drive is judged and passed, nothing followed). Not there at all is on this PC (the
-/// window makes it there); every other answer of the walk (a share, a mapped drive, a symbolic
-/// link, a junction onto anything else, Windows' own error) is not.
-pub fn on_this_pc(p: &Path) -> bool {
-    let Ok(c) = guard::check_path(p, Path::new(""), &NoServer) else { return false };
-    matches!(guard::walk(&c, guard::WalkRules { junctions: true, ..guard::WalkRules::default() }), Ok(_) | Err(guard::WalkRefusal::Missing { .. }))
-}
-
-/// The folders no output may go into (`Protected`), and the app's own folders that are NOT on
-/// this PC (`on_this_pc`). `Protected::new` opens the own folders as given when an output is
-/// checked, so one not on this PC is left out of it and never contacted; an output inside it is
-/// refused by its text alone instead (`off_pc_refusal`), so a session connected to that server
-/// cannot replace the window's files through a share spelling. The system folders are the
-/// guard's (fetched unverified, one off this PC kept as text).
-fn protected_with(own: Vec<PathBuf>, protect_system: bool) -> (Protected, Vec<PathBuf>) {
-    let (here, off): (Vec<PathBuf>, Vec<PathBuf>) = own.into_iter().partition(|p| on_this_pc(p));
-    (Protected::new(here, protect_system), off)
-}
-
-/// What Windows' drive table says a drive letter is (`QueryDosDeviceW` on `X:`: the table of this
-/// logon session, read locally; nothing is opened or contacted): its first target, as units.
-fn dos_target(letter: u16) -> Option<Vec<u16>> {
-    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
-    let name = [letter, u16::from(b':'), 0];
-    let mut buf = vec![0u16; 1024];
-    // SAFETY: a NUL-ended device name and a buffer of the length given.
-    let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n == 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(n);
-    buf.truncate(end);
-    Some(buf)
-}
-
-/// A path's text for comparing with a folder off this PC, nothing opened: absolute and verbatim
-/// (`cli_guard::verbatim`, text), the verbatim prefix taken off (`\\?\UNC\srv` is `\\srv`), a drive
-/// letter that `table` maps to a share written as that share (`\Device\LanmanRedirector\;Z:…\srv\
-/// share`, the newer `\Device\Mup\;LanmanRedirector\;Z:…\srv\share`, `\??\UNC\srv\share` for a
-/// `subst` onto one) and a `subst` onto a local path followed (at most four times), then lower
-/// case with no trailing separator.
-fn share_key(p: &Path, table: &dyn Fn(u16) -> Option<Vec<u16>>) -> String {
-    use std::os::windows::ffi::OsStrExt;
-    let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-    let starts = |v: &[u16], pre: &str| v.len() >= pre.len() && String::from_utf16_lossy(&v[..pre.encode_utf16().count()]).eq_ignore_ascii_case(pre);
-    let mut v: Vec<u16> = guard::verbatim(p, Path::new("")).as_os_str().encode_wide().collect();
-    for _ in 0..4 {
-        if starts(&v, r"\\?\UNC\") {
-            v = [w(r"\\"), v[8..].to_vec()].concat();
-        } else if starts(&v, r"\\?\") {
-            v = v[4..].to_vec();
-        }
-        let letter = v.len() >= 2 && v[1] == u16::from(b':') && v[0] < 128 && (v[0] as u8).is_ascii_alphabetic();
-        let Some(target) = letter.then(|| table(v[0])).flatten() else { break };
-        let rest = v[2..].to_vec();
-        if starts(&target, r"\??\UNC\") {
-            v = [w(r"\\"), target[8..].to_vec(), rest].concat();
-            break;
-        }
-        if starts(&target, r"\??\") {
-            v = [target[4..].to_vec(), rest].concat();
-            continue;
-        }
-        // A redirector's name for the drive: the share follows its `\;X:<id>` part.
-        let t = String::from_utf16_lossy(&target);
-        if let Some(at) = t.rfind(r"\;").and_then(|i| t[i + 2..].find('\\').map(|j| i + 2 + j + 1)) {
-            v = [w(r"\\"), w(&t[at..]), rest].concat();
-        }
-        break;
-    }
-    String::from_utf16_lossy(&v).to_lowercase().trim_end_matches('\\').to_string()
-}
-
-/// `path` is one of `folders` or inside one, by text only (`share_key`, whole parts).
-fn inside_by_share(path: &Path, folders: &[PathBuf], table: &dyn Fn(u16) -> Option<Vec<u16>>) -> bool {
-    let k = share_key(path, table);
-    folders.iter().map(|f| share_key(f, table)).any(|f| !f.is_empty() && (k == f || k.strip_prefix(&f).is_some_and(|r| r.starts_with('\\'))))
-}
-
-/// The refusal of an output file inside an own folder that is not on this PC (`protected_with`'s
-/// second value), by its text alone, in core's shape (`own_folder`), before core runs the command
-/// and before anything is opened: `--out` first, then the command's other output files (options,
-/// then positionals), as core judges them. A refused `--out` is not written; another refused
-/// file's document goes to `--out` when core would write `--out` (its own checks pass), as core
-/// does. None: core judges the line as always (a wrong line, a refused text and every other
-/// refusal stay core's).
-fn off_pc_refusal(args: &[OsString], s: &Services, protected: &Protected, off_pc: &[PathBuf], table: &dyn Fn(u16) -> Option<Vec<u16>>) -> Option<(String, i32)> {
-    let p = core::parse(&APP, args).ok()?;
-    let inside = |v: &std::ffi::OsStr| guard::check_path(Path::new(v), &s.cwd, s).is_ok_and(|c| inside_by_share(c.as_path(), off_pc, table));
-    // Core names a started command by what started it.
-    let shown = p.via.map_or(p.name(), |w| w.name);
-    let refusal = |option: &str, allowed: &[&str], v: &std::ffi::OsStr| core::render::<()>(&APP, s.elevated, Some(shown), None, Some(&core::file_refusal(&APP, option, allowed, Path::new(v), guard::Refusal::OwnFolder)));
-    let opts: Vec<&Opt> = p.command.options.iter().chain(p.via.map_or(&[][..], |w| w.options)).collect();
-    let has_out = opts.iter().any(|o| o.name == "--out") || (p.via.is_none() && !p.command.hidden);
-    let out = if has_out { p.text("--out") } else { None };
-    if let Some(v) = out
-        && inside(v)
-    {
-        return Some((refusal("--out", &[".json"], v), 1));
-    }
-    let mut files: Vec<(&str, &[&str], &std::ffi::OsStr)> = opts.iter().filter_map(|o| if let (Type::File(a), false) = (o.ty, o.name == "--out") { p.text(o.name).map(|v| (o.name, a, v)) } else { None }).collect();
-    files.extend(p.command.args.iter().zip(&p.args).filter_map(|(a, v)| if let Type::File(al) = a.ty { Some((a.name, al, v.as_os_str())) } else { None }));
-    let (option, allowed, v) = files.into_iter().find(|f| inside(f.2))?;
-    let doc = refusal(option, allowed, v);
-    // A started command's `--out` is its run file's place, not this document's: nothing written.
-    if let (Some(o), None) = (out, p.via) {
-        // As core: `--out` is judged first; a refused `--out` is core's to answer.
-        let overwrite = p.given("--overwrite");
-        let c = guard::check_path(Path::new(o), &s.cwd, s).ok()?;
-        guard::check_output(&c, &[".json"], overwrite, protected, &*s.probe).ok()?;
-        let _ = (s.write)(&c, doc.as_bytes(), overwrite, protected);
-    }
-    Some((doc, 1))
-}
-
 // ---------- the window's files, read only ----------
 
 /// jobs.json as read.
@@ -1023,13 +883,10 @@ type NotRead = (Option<String>, Option<&'static str>);
 /// on a disk only, never a link or a device): Ok(None) when it is not there.
 fn read_own(path: &Path, cap: u64, s: &Services) -> Result<Option<Vec<u8>>, NotRead> {
     let c = guard::check_path(path, &s.cwd, s).map_err(|r| (None, Some(r.word())))?;
-    // A file that is plainly not there is not there: the guard's reader would try three more
-    // times (a file being replaced by a move), some 45 ms each time, and `jobs` asks for two files
-    // per job that most jobs lack. Looked at as itself (no link followed), by the checked path.
-    if std::fs::symlink_metadata(c.as_path()).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(None);
-    }
-    match guard::read_capped(&c, cap) {
+    // A file that is plainly not there is not there at once (`IfMissing::Final`): `jobs` asks for
+    // two files per job that most jobs lack, and the reader's default looks again for a file being
+    // replaced by a move (some 45 ms per missing file).
+    match guard::read_capped_with(&c, cap, guard::IfMissing::Final) {
         Ok(b) => Ok(Some(b)),
         Err(ReadRefusal::Missing) => Ok(None),
         Err(ReadRefusal::Io(e)) => Err((Some(core::os_words(&e)), None)),
@@ -5960,12 +5817,15 @@ fn hash_at(folder: &guard::Held, name: &OsStr) -> Option<(String, u64)> {
 
 /// A restore record of this app's own writer's shape: a usable job id, a run id, a version path and
 /// a file name as `restore` takes them, its temporary name's pattern, a SHA-256 when it says
-/// copied, an owner, a start within the records' 30 days. Anything else is never settled.
+/// copied, an owner, a start within the records' 30 days. Anything else is never settled. A name
+/// the guard refuses only as a shell file is settled too: a record written before the guard
+/// counted `.website` and `.pif` as shell files (2026-11-30), and `--into-backup`, which keeps the
+/// backup's own name, may hold one; settling only reads the file there by handle.
 fn restore_shape(r: &RestoreRec) -> bool {
     crate::job::id_ok(&r.job_id)
         && crate::time::parse_run_id(&r.run).is_some()
         && rel_path(&r.path).as_deref() == Some(r.path.as_str())
-        && guard::check_new_name(OsStr::new(&r.name)).is_ok()
+        && matches!(guard::check_new_name(OsStr::new(&r.name)), Ok(()) | Err(guard::Refusal::ShellFile))
         && ((r.into_backup && r.temp.is_empty()) || is_restore_temp(&r.temp))
         && r.owner_pid.is_some()
         && r.started_ms.is_some()
@@ -6302,11 +6162,11 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
         let to_c = guard::check_path(given, &s.cwd, &places).map_err(|r| core::path_refusal(&APP, "--to folder", given, r))?;
         // A share on this PC itself (also through a drive letter mapped to it) is never opened: a
         // second name for a local folder, by text, nothing resolved.
-        let to_text_key = share_key(&to_c.shown(), &dos_target);
+        let to_text_key = guard::share_key(&to_c.shown());
         if share_root(&to_text_key).is_some_and(|(srv, _)| this_pc_server(&srv, &s.this_pc)) {
             return Err(Failure::refused("The --to folder is a network share on this PC itself, so it was not opened.", "this_pc_share").with_path(given));
         }
-        let (protected, _) = protected_with(vec![s.paths.config.clone(), s.paths.local_data.clone()], s.protect_system);
+        let (protected, _) = guard::protected_on_pc(&[s.paths.config.clone(), s.paths.local_data.clone()], s.protect_system);
         guard::check_output_folder(&to_c, &protected, &*s.probe).map_err(|r| core::path_refusal(&APP, "--to folder", given, r))?;
         let net = on_share(&to_c.shown());
         let target = if net {
@@ -6331,10 +6191,10 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
         for j in jobs.iter().filter(|j| crate::job::id_ok(&j.id)) {
             for (p, is_source) in [(&j.source, true), (&j.dest, false)] {
                 let Ok(c) = saved_path(p, &places, s) else { continue };
-                let by_text = key_under(&to_text_key, &share_key(&c.shown(), &dos_target));
+                let by_text = key_under(&to_text_key, &guard::share_key(&c.shown()));
                 let by_place = || -> bool {
                     let k = if on_share(p) {
-                        let same_share = share_root(&share_key(&c.shown(), &dos_target)).is_some_and(|r| Some(r) == share_root(&to_text_key));
+                        let same_share = share_root(&guard::share_key(&c.shown())).is_some_and(|r| Some(r) == share_root(&to_text_key));
                         if !net || !same_share {
                             return false;
                         }
@@ -6353,7 +6213,14 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
             }
         }
         let name = q.as_name.clone().unwrap_or_else(|| own_name.clone());
-        guard::check_new_name(OsStr::new(&name)).map_err(|r| core::path_refusal(&APP, "restored file", Path::new(&name), r))?;
+        // The window's Save as gives a file back under its own name whatever it is: a `.lnk`,
+        // `.url`, `.website`, `.pif` or `desktop.ini` kept in the backup is the person's own file
+        // (window parity, 2026-11-30). Every other refusal stands (a device name, a stream, a
+        // separator), and the write below never replaces anything.
+        match guard::check_new_name(OsStr::new(&name)) {
+            Ok(()) | Err(guard::Refusal::ShellFile) => {}
+            Err(r) => return Err(core::path_refusal(&APP, "restored file", Path::new(&name), r)),
+        }
         if open_look_from(raw, &name).is_ok() && !(into_source || q.replace) {
             return Err(core::path_refusal(&APP, "restored file", &to_c.shown().join(&name), guard::Refusal::Exists));
         }
@@ -6464,7 +6331,8 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
 /// How long `restore --to` waits for a saved folder on the target's own share to open.
 const SHARE_LOOK: Duration = Duration::from_secs(5);
 
-/// The server and share of a `share_key` text (`\\srv\share\...`, lower case); None for a local one.
+/// The server and share of a `guard::share_key` text (`\\SRV\SHARE\...`, folded as Windows compares
+/// names); None for a local one.
 fn share_root(key: &str) -> Option<(String, String)> {
     let mut it = key.strip_prefix(r"\\")?.splitn(3, '\\');
     let (srv, share) = (it.next()?, it.next()?);
@@ -6626,7 +6494,7 @@ fn run_file_place(p: &Path, s: &Services) -> Result<Checked, Failure> {
             };
         }
     }
-    let (protected, _) = protected_with(vec![s.paths.config.clone(), s.paths.local_data.clone()], s.protect_system);
+    let (protected, _) = guard::protected_on_pc(&[s.paths.config.clone(), s.paths.local_data.clone()], s.protect_system);
     guard::check_output(&c, &[".json"], true, &protected, &*s.probe).map_err(refused)?;
     Ok(c)
 }

@@ -407,12 +407,39 @@ fn put(from: &Path, target: &Path, token: &str, replace: bool) -> std::io::Resul
     Ok(())
 }
 
+/// How old (by its creation time) a temp of ours beside a file must be before a later restore or
+/// Save as of that file takes it for a leftover: a day. A copy still being made is minutes old.
+const STALE_TEMP: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// A restore or Save as killed mid-copy leaves `name.<6 hex>.vbtmp` beside the file for good: the
+/// next one of the same file removes such a temp of ours made more than a day ago (its creation
+/// time: a copy carries the version's modified time). Only files of exactly that pattern for this
+/// very name; links, folders and anything newer are left alone.
+fn clear_stale_temps(target: &Path) {
+    let (Some(dir), Some(base)) = (target.parent(), target.file_name().and_then(|n| n.to_str())) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let want = crate::exclude::fold(base);
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(n) = name.to_str() else { continue };
+        // The stem by byte count, only where that count falls on a character boundary of `n`.
+        if !crate::plan::is_any_temp(n) || n.len() != base.len() + 13 || n.get(..base.len()).is_none_or(|stem| crate::exclude::fold(stem) != want) {
+            continue;
+        }
+        let stale = e.metadata().ok().filter(|m| m.is_file() && !m.file_type().is_symlink()).and_then(|m| m.created().ok()).and_then(|c| c.elapsed().ok()).is_some_and(|age| age > STALE_TEMP);
+        if stale {
+            let _ = copy::remove_file(&e.path());
+        }
+    }
+}
+
 /// `from` copied whole to a temp name of ours beside `target` (made new: whatever has that name is
 /// never replaced or deleted); the temp's path.
 fn copy_beside(from: &Path, target: &Path, token: &str) -> std::io::Result<PathBuf> {
     if let Some(p) = target.parent() {
         std::fs::create_dir_all(p)?;
     }
+    clear_stale_temps(target);
     // The name as Windows has it (never through a lossy string).
     let mut name = target.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{token}{TEMP_SUFFIX}"));

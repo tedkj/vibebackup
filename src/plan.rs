@@ -288,6 +288,11 @@ pub fn plan(src: &dyn Lister, dst: &dyn Lister, dst_exists: bool, opt: &Options)
             if is_store(&rel, &s.name) || is_system(&s.name) || opt.exclusions.excludes(&path, &s.name) {
                 continue;
             }
+            // VibeBackup's own temp in the source (`name.<6 hex>.vbtmp`: a restore or Save as killed
+            // mid-copy) is never backed up.
+            if s.kind == Kind::File && is_any_temp(&s.name) {
+                continue;
+            }
             if last_key.as_deref() == Some(key.as_str()) {
                 // A case-sensitive folder holding both `a.txt` and `A.txt`: Windows can keep one.
                 p.problems.push((path, "Another entry in this folder has the same name in different letter case; only the first is backed up.".into()));

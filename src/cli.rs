@@ -1128,14 +1128,26 @@ impl Drop for H {
 }
 
 impl H {
-    /// FileAttributeTagInfo: attributes and reparse tag.
+    /// FileAttributeTagInfo: attributes and reparse tag. A file system that does not answer that
+    /// query (FAT32 and exFAT answer error 87, measured; some servers 1 or 50) holds no reparse
+    /// point: the attributes come from FileBasicInfo, tag 0, and a reparse bit there all the same
+    /// is the surrogate bit alone (a link of no known kind, never a plain item), as the guard does.
     fn attributes(&self) -> Option<(u32, u32)> {
-        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FileAttributeTagInfo, FileBasicInfo, GetFileInformationByHandleEx};
         // SAFETY: a zeroed struct of plain integers.
         let mut t: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
         // SAFETY: the open handle and a buffer of the size given.
-        let ok = unsafe { GetFileInformationByHandleEx(self.0, FileAttributeTagInfo, (&mut t as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) } != 0;
-        ok.then_some((t.FileAttributes, t.ReparseTag))
+        if unsafe { GetFileInformationByHandleEx(self.0, FileAttributeTagInfo, (&mut t as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32) } != 0 {
+            return Some((t.FileAttributes, t.ReparseTag));
+        }
+        if !matches!(std::io::Error::last_os_error().raw_os_error(), Some(1 | 50 | 87)) {
+            return None;
+        }
+        // SAFETY: a zeroed struct of plain integers.
+        let mut b: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: the open handle and a buffer of the size given.
+        let ok = unsafe { GetFileInformationByHandleEx(self.0, FileBasicInfo, (&mut b as *mut FILE_BASIC_INFO).cast(), size_of::<FILE_BASIC_INFO>() as u32) } != 0;
+        ok.then_some((b.FileAttributes, if b.FileAttributes & ATTR_REPARSE != 0 { SURROGATE } else { 0 }))
     }
 
     /// Where Windows says it is (`\\?\C:\...`, `\\?\UNC\server\...`), None when it will not say.
@@ -4117,8 +4129,7 @@ impl HandleOps {
             }
             Err(e) => return Err(e),
         };
-        // Its identity; where the file system gives none (some shares), its kind, size and time.
-        let id = entry.id();
+        // Where the file system gives no identity (some shares): its kind, size and time.
         let facts = (entry.attributes().map(|(a, _)| a & (ATTR_DIRECTORY | ATTR_REPARSE)), entry.size_and_time());
         let mut where_: Vec<&str> = vec!["versions", run_id];
         where_.extend(parents.iter().copied());
@@ -4132,6 +4143,10 @@ impl HandleOps {
                 Err(e) => return Err(e),
             }
         };
+        // Its identity read AFTER the move, by the same handle: on FAT and exFAT an id names the
+        // entry's place and moves with it (measured: every old copy set aside on a stick read as
+        // "not kept"); on NTFS and shares it is the id it had.
+        let id = entry.id();
         drop(entry);
         // Kept: found where it was put, the very entry.
         let same = |h: &H| match (id, h.id()) {
@@ -4678,7 +4693,9 @@ fn walk_end(which: &str, c: &Checked, saved: &Path) -> Result<(guard::Walked, Fi
     };
     let changed = || Failure::new("changed", format!("The job's {which} is not the folder its saved path leads to now, so nothing was done.")).with_state("side_changed").with_path(saved);
     let held = walked.folder().and_then(|h| raw_facts(std::os::windows::io::AsRawHandle::as_raw_handle(h) as HANDLE).1).ok_or_else(changed)?;
-    let engine = crate::copy::identity(&crate::scan::long(saved)).ok().filter(|i| i.full).map(|i| (i.volume, i.file));
+    // The short form where the file system has no 128-bit id (FAT, exFAT: error 87), exactly as
+    // `H::id` falls back to it.
+    let engine = crate::copy::identity(&crate::scan::long(saved)).ok().map(|i| (i.volume, i.file));
     if engine != Some(held) {
         return Err(changed());
     }

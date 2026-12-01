@@ -125,6 +125,12 @@ pub trait StepOps: Send + Sync {
     fn adopts(&self) -> bool {
         false
     }
+    /// Why the source's `rel` was left out when the caller left it for a reason of its own (the
+    /// command line leaves a file Windows keeps encrypted for the tray's run), for the run's file
+    /// list and the window's History; None: a link or an online-only file, as the planner leaves.
+    fn skip_note(&self, _rel: &str) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Shared between the run and the app: cancel, and the live numbers.
@@ -160,6 +166,12 @@ impl Control {
     fn set(&self, f: impl FnOnce(&mut Live)) {
         f(&mut self.live.lock().unwrap());
     }
+}
+
+/// The run's file list note for a source entry the plan left out: the caller's own reason when
+/// it gave one (`StepOps::skip_note`), else a link or an online-only file.
+fn skipped_note(ctl: &Control, rel: &str) -> &'static str {
+    ctl.ops.as_ref().and_then(|o| o.skip_note(rel)).unwrap_or("link or online-only")
 }
 
 pub struct Request<'a> {
@@ -440,7 +452,7 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
     }
     rec.skipped = p.skipped.len() as u64;
     for s in &p.skipped {
-        list.add(LineKind::Skipped, s, 0, "link or online-only");
+        list.add(LineKind::Skipped, s, 0, skipped_note(ctl, s));
     }
     for s in &spared {
         list.add(LineKind::Skipped, s, 0, KEPT_NOTE);

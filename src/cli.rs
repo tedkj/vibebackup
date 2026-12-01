@@ -186,7 +186,7 @@ const CAUSE_VALUES: &[&str] = &[
 ];
 const STEP_VALUES: &[&str] = &["rename", "make_folder", "look_backup", "look_source", "set_aside", "set_aside_temp", "set_time", "set_aside_old", "put_in_place", "copy"];
 const LINE_VALUES: &[&str] = &["new", "changed", "removed", "renamed", "failed", "skipped"];
-const NOTE_VALUES: &[&str] = &["folder", "old_leftover", "link_or_online_only", "kept", "changed_since_compare", "back_in_source", "changed_since_plan", "other"];
+const NOTE_VALUES: &[&str] = &["folder", "old_leftover", "link_or_online_only", "encrypted", "kept", "changed_since_compare", "back_in_source", "changed_since_plan", "other"];
 const NOT_READY_VALUES: &[&str] = &["nothing_to_do", "cut_short", "safety_stop", "no_space", "unreadable_row"];
 const FIRST_RUN_VALUES: &[&str] = &["missing", "empty", "older_marker", "take_over"];
 const ROW_RESULT_VALUES: &[&str] = &["done", "changed", "failed", "left", "gone", "not_reached"];
@@ -1738,6 +1738,14 @@ fn left_for_tray(kind: Kind, attrs: u32) -> bool {
     kind == Kind::File && attrs & ATTR_ENCRYPTED != 0
 }
 
+/// Attributes a test adds to a source entry by its name (a real EFS file is never made in a test:
+/// encrypting one would give the user's profile an EFS key): `efs-seam-*` reads as encrypted.
+/// None outside the tests.
+#[cfg(not(test))]
+fn test_attrs(_: &[u16]) -> u32 {
+    0
+}
+
 impl Lister for Tree {
     fn list(&self, rel: &str) -> std::io::Result<Vec<Item>> {
         if self.changed() {
@@ -1783,7 +1791,7 @@ impl Lister for Tree {
             .into_iter()
             .map(|e| {
                 let mut kind = e.kind();
-                if self.encrypted_left && left_for_tray(kind, e.attrs) {
+                if self.encrypted_left && left_for_tray(kind, e.attrs | test_attrs(&e.name)) {
                     kind = Kind::Placeholder;
                     if let Ok(n) = String::from_utf16(&e.name) {
                         locked(&self.encrypted).push(if rel.is_empty() { n } else { format!("{rel}\\{n}") });
@@ -3423,6 +3431,7 @@ fn note_code(kind: crate::history::Kind, note: &str) -> Option<&'static str> {
         (K::Removed, "folder") => "folder",
         (K::Removed, "an unfinished copy left by an older VibeBackup") => "old_leftover",
         (K::Skipped, "link or online-only") => "link_or_online_only",
+        (K::Skipped, ENCRYPTED) => "encrypted",
         (K::Skipped, n) if n == crate::run::KEPT_NOTE => "kept",
         (K::Skipped, "changed in the backup since the compare; looked at again at the next run") => "changed_since_compare",
         (K::Skipped, "back in the source since the compare; left in the backup") => "back_in_source",
@@ -4048,6 +4057,9 @@ struct HandleOps {
     ea_lost: Arc<Mutex<std::collections::HashSet<String>>>,
     /// This run claimed the backup folder (a first run): `StepOps::adopts`.
     adopts: bool,
+    /// The run's own source tree, which writes down each file it leaves for the tray's own run
+    /// because Windows keeps it encrypted (`StepOps::skip_note` asks it; None: no such tree).
+    left_for_tray: Option<Arc<Tree>>,
 }
 
 fn at_io(e: AtError) -> std::io::Error {
@@ -4355,6 +4367,10 @@ impl crate::run::StepOps for HandleOps {
             return Err((e, place));
         }
         Ok(aside.is_some())
+    }
+
+    fn skip_note(&self, rel: &str) -> Option<&'static str> {
+        self.left_for_tray.as_ref().is_some_and(|t| locked(&t.encrypted).iter().any(|x| x == rel)).then_some(ENCRYPTED)
     }
 
     fn encrypted(&self, rel: &str) -> bool {
@@ -5219,6 +5235,11 @@ struct EngineOut {
 fn engine_run(b: &Built, bound: &Bound, holds: &Holds, data: Arc<guard::OwnFolder>, s: &Services, hooks: &Hooks, deadline: Instant, start: i64, allow: Option<crate::job::Allowance>) -> EngineOut {
     use std::os::windows::io::AsRawHandle;
     let mut ctl = Control::default();
+    // The engine's listing: both trees by this companion's own Tree, within the run's deadline.
+    let left = deadline.saturating_duration_since(Instant::now());
+    let budget = Arc::new(Budget::new(left, if b.entries == ENTRY_CAP { s.entry_cap } else { b.entries }));
+    let src_tree = Arc::new(Tree::source(b.src_c.clone(), b.src_id, budget.clone()));
+    let dst_tree = Arc::new(Tree::new(b.dst_c.clone(), b.dst_id, budget));
     // Every file operation of the run by handle, through the folders this run holds.
     let gone: Arc<Mutex<std::collections::HashSet<String>>> = Default::default();
     let ea_lost: Arc<Mutex<std::collections::HashSet<String>>> = Default::default();
@@ -5236,6 +5257,7 @@ fn engine_run(b: &Built, bound: &Bound, holds: &Holds, data: Arc<guard::OwnFolde
         gone: gone.clone(),
         ea_lost: ea_lost.clone(),
         adopts: b.first != First::No,
+        left_for_tray: Some(src_tree.clone()),
     }));
     let cancel: Arc<AtomicI32> = ctl.cancel.clone();
     let side_moved = Arc::new(AtomicBool::new(false));
@@ -5252,11 +5274,6 @@ fn engine_run(b: &Built, bound: &Bound, holds: &Holds, data: Arc<guard::OwnFolde
             false
         }
     };
-    // The engine's listing: both trees by this companion's own Tree, within the run's deadline.
-    let left = deadline.saturating_duration_since(Instant::now());
-    let budget = Arc::new(Budget::new(left, if b.entries == ENTRY_CAP { s.entry_cap } else { b.entries }));
-    let src_tree = Arc::new(Tree::source(b.src_c.clone(), b.src_id, budget.clone()));
-    let dst_tree = Arc::new(Tree::new(b.dst_c.clone(), b.dst_id, budget));
     ctl.list_with = Some(Box::new(move |side: Side, rel: &str| match side {
         Side::Source => src_tree.list(rel),
         Side::Backup => dst_tree.list(rel),
@@ -6132,6 +6149,7 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
             gone: Default::default(),
             ea_lost: Default::default(),
             adopts: false,
+            left_for_tray: Default::default(),
         };
         let (parents, file) = split_rel(&q.path);
         for k in 1..=parents.len() {

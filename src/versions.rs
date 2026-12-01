@@ -302,28 +302,65 @@ fn own_token() -> String {
 }
 
 /// A Save as into the job's source (FS2). The file there now may hold changes made since the
-/// last run, which no backup has: it is first renamed beside it (`name (before restore).ext`,
-/// the first free one, never replacing anything), then the version is put in its place without
-/// replacing anything either. Ok(Some(new name)): the file that was there and where it is now.
-/// A folder of that name is refused. If the version cannot be put there, the file is renamed
-/// back.
-pub fn save_into_source(version: &Path, target: &Path) -> std::io::Result<Option<PathBuf>> {
+/// last run, which no backup has: the version is copied to a temp name of ours beside it first;
+/// only then is the file there renamed beside it (`name (before restore).ext`, the first free
+/// one, never replacing anything) and the copy renamed into its place without replacing anything
+/// either. So a restore cut short while it copies (a big file, a quit, a crash) leaves the file
+/// there under its own name; only the two renames lie between. Ok(Some(new name)): the file that
+/// was there and where it is now. A folder of that name is refused. If the copy cannot be put
+/// there, the file is renamed back and the temp removed. A file another program holds so that it
+/// cannot be renamed (Word, an Outlook PST) is refused before the copy (`movable`), and again by
+/// the rename should it become busy meanwhile.
+pub fn save_into_source(version: &Path, target: &Path) -> Result<Option<PathBuf>, NotSaved> {
     let t = long(target);
+    let folder = || std::io::Error::other("a folder of that name is there");
+    match std::fs::symlink_metadata(&t) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(m) if m.is_dir() => return Err(folder().into()),
+        Ok(_) => movable(&t)?,
+    }
+    let tmp = copy_beside(version, &t, &own_token())?;
+    let drop_tmp = |e: std::io::Error| {
+        let _ = copy::remove_file(&tmp);
+        NotSaved::from(e)
+    };
     let aside = match std::fs::symlink_metadata(&t) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-        Ok(m) if m.is_dir() => return Err(std::io::Error::other("a folder of that name is there")),
-        Ok(_) => Some(rename_beside(&t, "before restore")?),
+        Err(e) => return Err(drop_tmp(e)),
+        Ok(m) if m.is_dir() => return Err(drop_tmp(folder())),
+        Ok(_) => Some(rename_beside(&t, "before restore").map_err(drop_tmp)?),
     };
-    match put(version, &t, &own_token(), false) {
+    match copy::rename(&tmp, &t) {
         Ok(()) => Ok(aside),
         Err(e) => {
-            if let Some(a) = &aside {
-                let _ = copy::rename(a, &t);
-            }
-            Err(e)
+            let left = aside.filter(|a| copy::rename(a, &t).is_err());
+            Err(NotSaved { moved_to: left, ..drop_tmp(e) })
         }
     }
+}
+
+/// Why a Save as into the source did not happen; `moved_to`: where the file that was there is now
+/// when it could not be renamed back (its "(before restore)" name), None when it is where it was.
+#[derive(Debug)]
+pub struct NotSaved {
+    pub error: std::io::Error,
+    pub moved_to: Option<PathBuf>,
+}
+
+impl From<std::io::Error> for NotSaved {
+    fn from(error: std::io::Error) -> NotSaved {
+        NotSaved { error, moved_to: None }
+    }
+}
+
+/// The file at `t` can be renamed now: opened for DELETE with the sharing a rename needs, then
+/// closed again; another program holding it without delete sharing answers at once, with the
+/// error the rename would give.
+fn movable(t: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // DELETE; share read, write and delete; open the name itself, never a link's target.
+    std::fs::OpenOptions::new().access_mode(0x0001_0000).share_mode(0x7).custom_flags(0x0020_0000).open(t).map(drop)
 }
 
 /// Rename `t` to `stem (tag).ext` beside it, or `stem (tag 2).ext` and on when that is taken;
@@ -351,15 +388,7 @@ fn rename_beside(t: &Path, tag: &str) -> std::io::Result<PathBuf> {
 /// nothing is.
 fn put(from: &Path, target: &Path, token: &str, replace: bool) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-    if let Some(p) = target.parent() {
-        std::fs::create_dir_all(p)?;
-    }
-    // The name as Windows has it (never through a lossy string).
-    let mut name = target.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{token}{TEMP_SUFFIX}"));
-    let tmp = target.with_file_name(name);
-    let none = std::sync::atomic::AtomicI32::new(0);
-    copy::copy_file(from, &tmp, &none, &|_| {})?;
+    let tmp = copy_beside(from, target, token)?;
     if !replace {
         return copy::rename(&tmp, target).inspect_err(|_| {
             let _ = copy::remove_file(&tmp);
@@ -376,4 +405,19 @@ fn put(from: &Path, target: &Path, token: &str, replace: bool) -> std::io::Resul
         return Err(e);
     }
     Ok(())
+}
+
+/// `from` copied whole to a temp name of ours beside `target` (made new: whatever has that name is
+/// never replaced or deleted); the temp's path.
+fn copy_beside(from: &Path, target: &Path, token: &str) -> std::io::Result<PathBuf> {
+    if let Some(p) = target.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    // The name as Windows has it (never through a lossy string).
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{token}{TEMP_SUFFIX}"));
+    let tmp = target.with_file_name(name);
+    let none = std::sync::atomic::AtomicI32::new(0);
+    copy::copy_file(from, &tmp, &none, &|_| {})?;
+    Ok(tmp)
 }

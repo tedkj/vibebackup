@@ -420,8 +420,9 @@ impl App {
         self.ask(Confirm::SaveToSource { version, target, when }, "Restore into the source folder?", body, "Restore", false);
     }
 
-    /// The yes to a Save as into the source (FS2): the file there now is renamed beside it first
-    /// (`versions::save_into_source`), so its unsaved-to-backup changes are never lost.
+    /// The yes to a Save as into the source (FS2): once the version is copied beside it, the file
+    /// there now is renamed beside it (`versions::save_into_source`), so its unsaved-to-backup
+    /// changes are never lost.
     pub(crate) fn write_into_source(&self, version: PathBuf, target: PathBuf, when: String) {
         let (tx, wake) = self.sender();
         std::thread::spawn(move || {
@@ -429,7 +430,8 @@ impl App {
             let result = match versions::save_into_source(&version, &target) {
                 Ok(None) => Ok(format!("Saved the version of {when} as {name}.")),
                 Ok(Some(aside)) => Ok(format!("Saved the version of {when} as {name}. The file that was there is now {}.", crate::host::plain(&aside).display())),
-                Err(e) => Err(format!("Could not save {name}: {}. The file there was left as it is.", crate::copy::describe(&e))),
+                Err(versions::NotSaved { error, moved_to: None }) => Err(format!("Could not save {name}: {}. The file there was left as it is.", crate::copy::describe(&error))),
+                Err(versions::NotSaved { error, moved_to: Some(at) }) => Err(format!("Could not save {name}: {}. The file that was there is now {}.", crate::copy::describe(&error), crate::host::plain(&at).display())),
             };
             let _ = tx.send(Msg::Done { result });
             wake();

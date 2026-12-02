@@ -334,9 +334,9 @@ const RESTORE: Cmd = Cmd {
     ],
     examples: &[
         "restore Projects \"Finance\\budget.xlsx\" --run 2026-11-23_090000 --into-backup",
-        "restore Projects \"Finance\\budget.xlsx\" --run 2026-11-23_090000 --to C:\\Users\\me\\Projects\\Finance",
+        "restore Projects \"Finance\\budget.xlsx\" --run 2026-11-23_090000 --to D:\\Restore\\Finance",
         "restore Projects notes.txt --run 2026-11-24_090000 --to D:\\Restored --as \"notes (yesterday).txt\" --out restored.json",
-        "restore Projects notes.txt --run 2026-11-24_090000 --to C:\\Users\\me\\Desktop --replace",
+        "restore Projects notes.txt --run 2026-11-24_090000 --to D:\\Restore\\Notes --replace",
     ],
     result: "summary (the job's name and the size only, never a file name), job { id, name }, path (the version's path in the backup, as given), run, to (the folder, as checked; with --into-backup the backup folder), file (the copy's full path), set_aside (what was in its place and where it went: { name } of the file renamed beside it in --to, or { run_id } of the old versions folder the backup's file went to; null when nothing was there), bytes, verified (true: the copy's bytes are the kept version's, by SHA-256 of both), record (the restore's id in history).",
     notes: &[

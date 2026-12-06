@@ -300,8 +300,8 @@ checks that whole folder against a pinned hash before it runs anything from it.
 `installer\notices.ps1` writes `THIRD-PARTY-NOTICES.txt` for each build (every crate the app
 links, with its licence text), and the installer puts it and `LICENSE` next to the app.
 
-`vendor/` holds Slint's `i-slint-core` 1.18.1 with one small repaint fix; `vendor/README.md` says
-what changed and why.
+`vendor/` holds no patched crate any more: Slint 1.19.1 has the repaint fix the old copy of
+`i-slint-core` carried; `vendor/README.md` says more.
 
 ## License
 

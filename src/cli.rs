@@ -3928,7 +3928,7 @@ fn set_basic(h: &H, attributes: u32, written: Option<u64>) -> std::io::Result<()
 /// The open file (DELETE access) marked deleted: gone when its last handle closes.
 fn delete_open(h: &H) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle};
-    let d = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let d = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: an open handle with DELETE access and a struct of the size given.
     if unsafe { SetFileInformationByHandle(h.0, FileDispositionInfo, (&d as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32) } == 0 {
         return Err(std::io::Error::last_os_error());
@@ -3983,7 +3983,7 @@ fn copy_eas(src: HANDLE, dst: HANDLE) -> bool {
     let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
     // SAFETY: an open handle (read-EA access), a status block and a buffer of the size given; the
     // whole list from the start, no list of names asked.
-    let st = unsafe { NtQueryEaFile(src, &mut io, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, false, std::ptr::null(), 0, std::ptr::null(), true) };
+    let st = unsafe { NtQueryEaFile(src, &mut io, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, 0, std::ptr::null(), 0, std::ptr::null(), 1) };
     if st < 0 {
         return false;
     }

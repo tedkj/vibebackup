@@ -1752,10 +1752,10 @@ fn left_for_tray(kind: Kind, attrs: u32) -> bool {
 
 /// Attributes a test adds to a source entry by its name (a real EFS file is never made in a test:
 /// encrypting one would give the user's profile an EFS key): `efs-seam-*` reads as encrypted.
-/// None outside the tests.
-#[cfg(not(test))]
-fn test_attrs(_: &[u16]) -> u32 {
-    0
+/// None outside the tests. One function for both builds (cfg!, not a #[cfg] pair), so the
+/// source builds as a test build too when the tests themselves are not in the tree.
+fn test_attrs(name: &[u16]) -> u32 {
+    if cfg!(test) && String::from_utf16_lossy(name).starts_with("efs-seam-") { ATTR_ENCRYPTED } else { 0 }
 }
 
 impl Lister for Tree {

@@ -161,7 +161,7 @@ A real run against a test job (its paths shortened), trimmed where it says `...`
 > VibeBackup-cli.exe plan Projects --limit 2
 {
   "app": "vibebackup",
-  "version": "0.2.2-preview",
+  "version": "0.2.3",
   "contract": 2,
   "elevated": false,
   "command": "plan",
@@ -290,7 +290,7 @@ new, so Windows SmartScreen may still warn before it runs. Compare the installer
 the one in `SHA256SUMS.txt` on the release page:
 
 ```powershell
-Get-FileHash .\VibeBackup_0.2.2-preview_x64-setup.exe
+Get-FileHash .\VibeBackup_0.2.3_x64-setup.exe
 ```
 
 Builds are not reproducible yet. The hash and the signature show that your download is the

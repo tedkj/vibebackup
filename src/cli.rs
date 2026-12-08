@@ -1810,7 +1810,8 @@ impl Lister for Tree {
                     }
                 }
                 match String::from_utf16(&e.name) {
-                    Ok(name) => Item { name, kind, size: if kind == Kind::Dir { 0 } else { e.size }, mtime: e.mtime },
+                    // A name a server handed out with `\`, `/`, `:` or NUL in it is a bad name.
+                    Ok(name) => crate::plan::listed(name, kind, e.size, e.mtime),
                     Err(_) => Item { name: String::from_utf16_lossy(&e.name), kind: Kind::BadName, size: 0, mtime: 0 },
                 }
             })

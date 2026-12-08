@@ -56,8 +56,25 @@ pub enum Kind {
     /// A cloud file whose data is not on this PC (OneDrive "online only"): reading it would
     /// download it, so it is skipped.
     Placeholder,
-    /// A name that is not valid Unicode (NTFS allows it; a copy by name cannot reach it).
+    /// A name that is not valid Unicode (NTFS allows it; a copy by name cannot reach it), or one
+    /// holding a character no Windows name may hold (`not_a_name`).
     BadName,
+}
+
+/// A name from a listing that holds `\`, `/`, `:` or NUL. Windows never makes one, but a server
+/// may hand it out; joined into a path it would reach another folder (`\`, `/`) or another file's
+/// data stream (`:`), so it is listed as a bad name and never copied.
+pub fn not_a_name(name: &str) -> bool {
+    name.contains(['\\', '/', ':', '\0'])
+}
+
+/// One entry as a lister read it (valid Unicode), as the plan takes it: a name that is not a
+/// name (`not_a_name`) is a bad name; a folder has no size.
+pub fn listed(name: String, kind: Kind, size: u64, mtime: u64) -> Item {
+    if not_a_name(&name) {
+        return Item { name, kind: Kind::BadName, size: 0, mtime: 0 };
+    }
+    Item { name, kind, size: if kind == Kind::Dir { 0 } else { size }, mtime }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -306,6 +323,10 @@ pub fn plan(src: &dyn Lister, dst: &dyn Lister, dst_exists: bool, opt: &Options)
                 theirs_too(&mut p, join(&rel, &d.name));
             }
             match s.kind {
+                Kind::BadName if not_a_name(&s.name) => {
+                    p.problems.push((path, "This name holds a character Windows does not allow in a name (such as : or \\), so it is not backed up. Rename it where it is kept to back it up.".into()));
+                    continue;
+                }
                 Kind::BadName => {
                     p.problems.push((path, "This name is not valid Unicode; nothing can copy it by name. Rename it to back it up.".into()));
                     continue;

@@ -19,8 +19,9 @@ with a native Slint interface, with no browser engine inside.
   `.vibebackup\versions\` in the destination and kept 30 days (or 7, 90, 365, forever). Search
   them by name, put one back into the backup, or save a copy anywhere (your source folder too).
 - **Safety limit:** a run that would remove or replace more than 500 files, or more than a quarter
-  of the backup, stops before touching anything and asks you. Ransomware and accidental wipes look
-  exactly like that.
+  of the backup when that is more than 20 files, stops before touching anything and asks you. It
+  catches mass changes such as an accidental wipe, but it does not make the backup ransomware-proof:
+  keep another copy offline or off-site too.
 - **Careful copies:** each file is copied to a temporary name and renamed into place only when it
   is whole, so a failed, locked or cancelled copy leaves the backup's file as it was. Links and
   junctions are never followed, and cloud files that aren't on this PC are skipped.
@@ -30,6 +31,10 @@ with a native Slint interface, with no browser engine inside.
 
 What it doesn't do: encryption, compression, cloud targets or shadow copies of open files (those
 need admin rights). A file another program keeps locked is reported and tried again next run.
+
+Run it as yourself, not as administrator. It needs no admin rights, and it copies files by their
+path, so a copy running as administrator could be steered by another program into places your
+own account cannot write.
 
 ## What it touches on your PC
 

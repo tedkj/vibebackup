@@ -61,6 +61,8 @@ struct Ctx<'a> {
     progress: &'a dyn Fn(u64),
 }
 
+/// CopyFileExW's progress routine. It runs on the thread that called `copy_file`, inside that call,
+/// so the `Ctx` it is handed is alive and used by nobody else meanwhile.
 unsafe extern "system" fn on_progress(
     _total: i64,
     done: i64,
@@ -73,6 +75,8 @@ unsafe extern "system" fn on_progress(
     data: *const core::ffi::c_void,
 ) -> u32 {
     use windows_sys::Win32::Storage::FileSystem::{PROGRESS_CANCEL, PROGRESS_CONTINUE};
+    // SAFETY: `data` is the context `copy_file` passed: a `Ctx` on its stack that outlives the
+    // synchronous CopyFileExW call this routine runs inside. Only shared access is taken.
     let ctx = unsafe { &*(data as *const Ctx) };
     (ctx.progress)(done.max(0) as u64);
     if ctx.cancel.load(Ordering::Relaxed) != 0 { PROGRESS_CANCEL } else { PROGRESS_CONTINUE }
@@ -84,6 +88,8 @@ pub fn copy_file(src: &Path, dst: &Path, cancel: &AtomicI32, progress: &dyn Fn(u
     use windows_sys::Win32::Storage::FileSystem::{COPY_FILE_FAIL_IF_EXISTS, CopyFileExW};
     let (s, d) = (wide(src), wide(dst));
     let ctx = Ctx { cancel, progress };
+    // SAFETY: two NUL-ended wide paths alive for the call; the context points at `ctx` and the
+    // cancel flag at `cancel`, both alive until CopyFileExW returns (it returns only when done).
     let ok = unsafe {
         CopyFileExW(
             s.as_ptr(),
@@ -105,6 +111,8 @@ pub fn set_mtime(path: &Path, ticks: u64) -> io::Result<()> {
         CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SetFileTime,
     };
     let w = wide(path);
+    // SAFETY: an open for attribute writes on a NUL-ended wide path; one time set through a
+    // FILETIME on the stack (null for the two left alone); the handle is closed once.
     unsafe {
         let h = CreateFileW(
             w.as_ptr(),
@@ -131,6 +139,7 @@ pub fn set_mtime(path: &Path, ticks: u64) -> io::Result<()> {
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let (f, t) = (wide(from), wide(to));
+    // SAFETY: two NUL-ended wide paths alive for the call.
     if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), 0) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
@@ -151,6 +160,7 @@ pub fn copy_dir_attributes(src: &Path, dst: &Path) {
     };
     let keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
     let (s, d) = (wide(src), wide(dst));
+    // SAFETY: attribute reads and one write on two NUL-ended wide paths alive for the block.
     unsafe {
         let a = GetFileAttributesW(s.as_ptr());
         if a != INVALID_FILE_ATTRIBUTES && a & keep != 0 {
@@ -216,6 +226,8 @@ pub fn identity(path: &Path) -> io::Result<Identity> {
         GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
     };
     let w = wide(path);
+    // SAFETY: an open for attributes only on a NUL-ended wide path; queries into zeroed structs and
+    // a buffer of the sizes given; the handle is closed once on every path that opened it.
     unsafe {
         let h = CreateFileW(w.as_ptr(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut());
         if h == INVALID_HANDLE_VALUE {

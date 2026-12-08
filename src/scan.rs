@@ -67,14 +67,18 @@ impl Lister for FsLister {
                 out.push(Item { name: name.to_string_lossy().into_owned(), kind: Kind::BadName, size: 0, mtime: 0 });
                 continue;
             };
+            // A name a server handed out with `\`, `/`, `:` or NUL in it is a bad name, never
+            // looked at further.
+            if crate::plan::not_a_name(&name) {
+                out.push(crate::plan::listed(name, Kind::BadName, 0, 0));
+                continue;
+            }
             let (ft, md) = match (e.file_type(), e.metadata()) {
                 (Ok(ft), Ok(md)) => (ft, md),
                 // Gone between the listing and now: as if never listed.
                 _ => continue,
             };
-            let kind = kind_of(ft, md.file_attributes());
-            let size = if kind == Kind::Dir { 0 } else { md.file_size() };
-            out.push(Item { name, kind, size, mtime: md.last_write_time() });
+            out.push(crate::plan::listed(name, kind_of(ft, md.file_attributes()), md.file_size(), md.last_write_time()));
         }
         Ok(out)
     }

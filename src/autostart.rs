@@ -5,6 +5,8 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW,
 };
 
+use std::path::{Path, PathBuf};
+
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const VALUE: &str = "VibeBackup";
 /// The dev-hooks build's stand-in for the Run key: inert (Windows never reads it), so a live
@@ -39,20 +41,7 @@ impl Autostart {
     }
 
     pub fn current(&self) -> Option<String> {
-        let (k, v) = (crate::host::wide(&self.key), crate::host::wide(&self.value));
-        let mut size: u32 = 0;
-        unsafe {
-            if RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) != 0 {
-                return None;
-            }
-            let mut buf = vec![0u16; (size as usize).div_ceil(2) + 1];
-            let mut size = (buf.len() * 2) as u32;
-            if RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) != 0 {
-                return None;
-            }
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            Some(String::from_utf16_lossy(&buf[..len]))
-        }
+        read_sz(&self.key, &self.value)
     }
 
     pub fn enabled(&self) -> bool {
@@ -62,6 +51,9 @@ impl Autostart {
     pub fn set(&self, on: bool, command: &str) -> Result<(), String> {
         let k = crate::host::wide(&self.key);
         let v = crate::host::wide(&self.value);
+        // SAFETY: NUL-ended wide key and value names alive for the block; the created key's
+        // handle is an out-pointer, closed once after the one write; the data is a NUL-ended
+        // wide string whose byte length is passed with it.
         unsafe {
             if !on {
                 let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr());
@@ -79,14 +71,66 @@ impl Autostart {
         }
     }
 
-    /// Turned on, but pointing at an exe that moved (an update installed elsewhere): fix it.
+    /// Turned on, but pointing at another exe: it follows this one only when the exe it names is
+    /// gone (an update installed elsewhere) or this is the installed exe. A stray copy started
+    /// once (from Downloads, a stick, a build folder) never takes over the login entry.
     pub fn repair(&self) {
-        if let Some(cur) = self.current() {
-            let want = Self::command();
-            if cur != want {
-                let _ = self.set(true, &want);
-            }
+        let installed = installed_exe();
+        self.repair_from(installed.as_deref(), &std::env::current_exe().unwrap_or_default(), &Self::command());
+    }
+
+    /// `repair` with its inputs: the installed exe (None: not installed), the running exe and the
+    /// command it would register.
+    pub fn repair_from(&self, installed: Option<&Path>, running: &Path, want: &str) {
+        let Some(cur) = self.current() else { return };
+        if cur == want {
+            return;
         }
+        let gone = registered_exe(&cur).is_none_or(|p| !p.is_file());
+        let is_installed = installed.is_some_and(|i| match (crate::copy::identity(i), crate::copy::identity(running)) {
+            (Ok(a), Ok(b)) => a.same(&b),
+            _ => false,
+        });
+        if gone || is_installed {
+            let _ = self.set(true, want);
+        }
+    }
+}
+
+/// The exe a Run value names: the quoted path at its start, else everything before ` --`.
+fn registered_exe(cmd: &str) -> Option<PathBuf> {
+    let c = cmd.trim();
+    let p = match c.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => c.split(" --").next()?,
+    };
+    (!p.trim().is_empty()).then(|| PathBuf::from(p.trim()))
+}
+
+/// The installed exe, as the installer recorded its folder (`InstallLocation` in this user's
+/// Installed apps entry). None when VibeBackup is not installed for this user.
+fn installed_exe() -> Option<PathBuf> {
+    let dir = read_sz(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\VibeBackup", "InstallLocation")?;
+    (!dir.trim().is_empty()).then(|| Path::new(dir.trim()).join(crate::check::EXE))
+}
+
+/// A string value under HKCU; None when it is not there or not a string.
+fn read_sz(key: &str, value: &str) -> Option<String> {
+    let (k, v) = (crate::host::wide(key), crate::host::wide(value));
+    let mut size: u32 = 0;
+    // SAFETY: NUL-ended wide key and value names alive for the block; the first call only asks
+    // the size, the second writes at most `size` bytes into a buffer of that many bytes.
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) != 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2) + 1];
+        let mut size = (buf.len() * 2) as u32;
+        if RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
     }
 }
 
@@ -100,6 +144,7 @@ pub fn remove_test_key(tag: &str) {
     use windows_sys::Win32::System::Registry::{RegDeleteKeyW, RegDeleteTreeW};
     let k = crate::host::wide(&test_key(tag));
     let parent = crate::host::wide(r"Software\VibeBackupTest");
+    // SAFETY: NUL-ended wide key names alive for the block, under this user's own hive.
     unsafe {
         RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr());
         RegDeleteKeyW(HKEY_CURRENT_USER, k.as_ptr());

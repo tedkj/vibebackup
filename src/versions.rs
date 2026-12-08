@@ -395,16 +395,35 @@ fn put(from: &Path, target: &Path, token: &str, replace: bool) -> std::io::Resul
         });
     }
     let (t, d) = (crate::host::wide_path(&tmp), crate::host::wide_path(target));
-    if unsafe { MoveFileExW(t.as_ptr(), d.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
-        let e = std::io::Error::last_os_error();
-        // A read-only file in the way: clear it and try once more.
-        if e.kind() == std::io::ErrorKind::PermissionDenied && copy::remove_file(target).is_ok() && copy::rename(&tmp, target).is_ok() {
-            return Ok(());
+    // SAFETY (inside `go`): two NUL-ended wide paths alive for each call.
+    let go = || if unsafe { MoveFileExW(t.as_ptr(), d.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) };
+    // A read-only file in the way: its flag cleared and the replace tried once more, still in one
+    // step (the old file is never deleted first, so a failure keeps it); the flag goes back if
+    // that fails too.
+    let r = match go() {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && read_only(target) => {
+            set_read_only(target, false);
+            go().inspect_err(|_| set_read_only(target, true))
         }
+        r => r,
+    };
+    if r.is_err() {
         let _ = copy::remove_file(&tmp);
-        return Err(e);
     }
-    Ok(())
+    r
+}
+
+fn read_only(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).map(|m| m.permissions().readonly()).unwrap_or(false)
+}
+
+fn set_read_only(p: &Path, on: bool) {
+    if let Ok(m) = std::fs::symlink_metadata(p) {
+        let mut perm = m.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(on);
+        let _ = std::fs::set_permissions(p, perm);
+    }
 }
 
 /// How old (by its creation time) a temp of ours beside a file must be before a later restore or

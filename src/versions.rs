@@ -187,6 +187,9 @@ pub fn look(dest: &Path, query: &str, limit: usize) -> Found {
                     unread += 1;
                     break;
                 };
+                // A name that is not valid Unicode, or an entry whose type or size cannot be read,
+                // is left out without counting as unread, so the answer can miss it and still not
+                // say it is partial. Links are left out on purpose: they are never followed.
                 let Ok(name) = e.file_name().into_string() else { continue };
                 let child = crate::plan::join(&rel, &name);
                 let Ok(ft) = e.file_type() else { continue };

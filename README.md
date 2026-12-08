@@ -52,6 +52,10 @@ Nothing, unless you press About's "Check this install": then it fetches the sign
 from getvibeware.com to check that your copy is complete and matches the published release. No
 updates are fetched, nothing is sent about you or your files.
 
+The check of the files' signatures stays offline, so it does not ask whether the signing
+certificate was revoked. It compares each file with the signed release list instead. An old copy
+of that list can hide that a newer version exists. It cannot make a changed file pass.
+
 ## From a script or an AI agent
 
 `VibeBackup-cli.exe`, installed beside `VibeBackup.exe` (by default in
@@ -268,11 +272,19 @@ Windows keeps encrypted (the tray's run copies it), and `start plan` / `start re
 goes up to 24 hours in the foreground). `VibeBackup.exe` itself is unchanged; the engine gained
 hooks only the command line sets (a step check, a listing and the file operations of its own).
 
+A background run (`start run`) leaves the terminal's job when the job allows it, so it keeps
+running after the terminal closes. `stop <run id>` ends it. With `--out <file> --overwrite`, the
+old file is gone once the run starts.
+
+`cli_guard.rs`, `cli_core.rs` and `cli_runs.rs` in `src/` are the same files in every VibeWare app,
+byte for byte. Not every app uses every part of them.
+
 ## Download
 
 Get the installer from [Releases](https://github.com/tedkj/vibebackup/releases) or from
 [getvibeware.com](https://getvibeware.com). It installs for your user only, without admin rights.
-The installer and the app are code signed by "Open Source Developer Ted Kenneth Johansen" (the
+The installer, the uninstaller, `VibeBackup.exe` and `VibeBackup-cli.exe` are code signed by
+"Open Source Developer Ted Kenneth Johansen" (the
 certificate's name; right-click the file, Properties › Digital Signatures). The certificate is
 new, so Windows SmartScreen may still warn before it runs. Compare the installer's SHA-256 with
 the one in `SHA256SUMS.txt` on the release page:
@@ -281,11 +293,21 @@ the one in `SHA256SUMS.txt` on the release page:
 Get-FileHash .\VibeBackup_0.2.2-preview_x64-setup.exe
 ```
 
-Uninstall it from Windows' Settings › Apps. Your jobs and their backups stay where they are.
+Builds are not reproducible yet. The hash and the signature show that your download is the
+published file. They do not show that it was built from this source.
+
+Uninstall it from Windows' Settings › Apps. The uninstaller removes both exes, the uninstaller
+itself, the licence files, the Start menu shortcut, the install folder (by default
+`%LOCALAPPDATA%\Programs\VibeBackup`) when nothing else is left in it, the "Start with Windows"
+entry and the uninstall entry under `HKEY_CURRENT_USER`. Your jobs and their backups stay where
+they are: the settings in `%APPDATA%\com.tedkj.vibebackup`, the history and the command line's
+plans and runs in `%LOCALAPPDATA%\com.tedkj.vibebackup`, and the `.vibebackup` folder with the old
+versions in each backup. Delete those yourself to remove everything.
 
 ## Building from source
 
-You need a current stable Rust toolchain on Windows (the MSVC target).
+You need Rust on Windows (the MSVC target). `rust-toolchain.toml` pins Rust 1.99.1, and rustup
+picks it up by itself.
 
 ```sh
 cargo build --release --locked
@@ -293,6 +315,13 @@ cargo build --release --locked
 
 The app is then at `target\release\vibebackup.exe`. `cargo run -- --tray` starts it in the tray
 only, as at login.
+
+The test suites are kept out of this repository. Comments in the code that name a file under
+`tests/` refer to them. Short codes in comments, such as RAB-3, and mentions of SPEC or DECISIONS
+point to the author's own notes, which are not published.
+
+`cargo audit` reports 0 vulnerabilities, and a handful of "unmaintained" notices for crates that
+the UI toolkit (Slint) pulls in. Those have no fixed version upstream yet.
 
 ### Building the installer
 

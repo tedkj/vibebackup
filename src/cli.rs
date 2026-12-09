@@ -6402,7 +6402,7 @@ fn lent_raw<T>(raw: HANDLE, g: impl FnOnce(&H) -> T) -> T {
     r
 }
 
-// ---------- background runs: `start run` on the family's run module (src/cli_runs.rs) ----------
+// ---------- background runs: `start run` on the vibeware-cli library's `cli_runs` ----------
 
 /// A background run's last saved result (its whole `result` object), once its copy has taken its
 /// file over: the panic's mark (`mark_failed`) writes it again with state failed.

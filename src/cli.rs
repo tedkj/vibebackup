@@ -4002,7 +4002,7 @@ fn copy_eas(src: HANDLE, dst: HANDLE) -> bool {
 /// A file's other data streams (`:name:$DATA`, the main one aside), from its handle
 /// (FileStreamInfo): the names to open relative to that handle.
 fn other_streams(h: &H) -> std::io::Result<Vec<Vec<u16>>> {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_STREAM_INFO, FileStreamInfo, GetFileInformationByHandleEx};
+    use windows_sys::Win32::Storage::FileSystem::{FileStreamInfo, GetFileInformationByHandleEx};
     let mut buf = vec![0u64; 8 * 1024];
     // SAFETY: an open handle and an 8-byte aligned buffer of the size given.
     if unsafe { GetFileInformationByHandleEx(h.0, FileStreamInfo, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32) } == 0 {
@@ -4010,30 +4010,45 @@ fn other_streams(h: &H) -> std::io::Result<Vec<Vec<u16>>> {
         // No streams at all (a file system without them): none.
         return if e.raw_os_error() == Some(38) { Ok(Vec::new()) } else { Err(e) };
     }
-    let base = buf.as_ptr() as *const u8;
+    stream_names(&buf)
+}
+
+/// The stream names in a page FileStreamInfo filled, the main stream (`::$DATA`) and empty names
+/// left out. Every entry is checked against the page before any of it is read: the entry 8-byte
+/// aligned, its whole struct inside the page, its name inside the page, the next entry's offset 0
+/// or at least a header further. A breach is ERROR_INVALID_DATA (13). Windows does not say how
+/// much of the page it filled, so the page's size is the bound.
+fn stream_names(page: &[u64]) -> std::io::Result<Vec<Vec<u16>>> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_STREAM_INFO;
+    let bad = || std::io::Error::from_raw_os_error(13);
+    let size = page.len() * 8;
+    let whole = size_of::<FILE_STREAM_INFO>();
     let header = std::mem::offset_of!(FILE_STREAM_INFO, StreamName);
+    let base = page.as_ptr() as *const u8;
+    let main = wide("::$DATA");
     let (mut at, mut out) = (0usize, Vec::new());
     loop {
-        if at + header > buf.len() * 8 {
-            return Err(std::io::Error::from_raw_os_error(13));
+        if !at.is_multiple_of(8) || at + whole > size {
+            return Err(bad());
         }
-        // SAFETY: Windows filled whole entries from `base`; each says where the next is (checked).
+        // SAFETY: `at..at + whole` lies inside the page (checked above); read_unaligned copies the
+        // plain struct out whatever its alignment.
         let e = unsafe { std::ptr::read_unaligned(base.add(at) as *const FILE_STREAM_INFO) };
-        let len = e.StreamNameLength as usize / 2;
-        if at + header + len * 2 > buf.len() * 8 {
-            return Err(std::io::Error::from_raw_os_error(13));
+        let (next, name_bytes) = (e.NextEntryOffset as usize, e.StreamNameLength as usize);
+        if at + header + name_bytes > size || (next != 0 && next < header) {
+            return Err(bad());
         }
-        // SAFETY: the name lies inside the buffer (checked above).
-        let name = unsafe { std::slice::from_raw_parts(base.add(at + header) as *const u16, len) };
-        if name != wide("::$DATA").as_slice() && !name.is_empty() {
+        // SAFETY: the name's bytes lie inside the page (checked above) and start 2-byte aligned
+        // (`at` is a multiple of 8 in an 8-byte aligned page, the header's size is even).
+        let name = unsafe { std::slice::from_raw_parts(base.add(at + header) as *const u16, name_bytes / 2) };
+        if name != main.as_slice() && !name.is_empty() {
             out.push(name.to_vec());
         }
-        if e.NextEntryOffset == 0 {
-            break;
+        if next == 0 {
+            return Ok(out);
         }
-        at += e.NextEntryOffset as usize;
+        at += next;
     }
-    Ok(out)
 }
 
 /// A folder handle a run holds (`Holds`), borrowed by the run's operations: the `Holds` outlive the

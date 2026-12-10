@@ -556,10 +556,16 @@ impl Services {
     /// A fresh portable copy has no `VibeBackup-data` yet, and the shared guard (and the run
     /// machinery) makes only the folders from the data folder down: right before a write into it,
     /// the one above is made. A stick that cannot be written fails in the guard, with its own answer.
-    fn ready(&self) {
+    /// A link at `VibeBackup-data` is refused here: the guard's walk goes through a link above the
+    /// data folder, so the command line never writes through one.
+    fn ready(&self) -> Result<(), Failure> {
         if let Some(dir) = &self.portable {
             let _ = crate::portable::make_data_root(dir);
+            if crate::portable::data_root_is_link(dir) {
+                return Err(Failure::refused("VibeBackup-data beside the exe leads elsewhere through a link, which the command line never follows, so nothing was done.", "link").with_path(&dir.join(crate::portable::DATA)));
+            }
         }
+        Ok(())
     }
 }
 
@@ -870,7 +876,10 @@ pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
         }
         prepare(p)
     };
-    core::execute(&APP, args, &world, prepare, |l: Line, call: &Call| body(l, call, s, &off_pc))
+    // Only the folders this copy uses stop its commands: the other place (installed or portable) is
+    // in the protected list, never opened, and never refuses a command of this copy.
+    let used_off: Vec<PathBuf> = off_pc.into_iter().filter(|p| *p == s.paths.config || *p == s.paths.local_data).collect();
+    core::execute(&APP, args, &world, prepare, |l: Line, call: &Call| body(l, call, s, &used_off))
 }
 
 /// What the command came to (`execute`'s body).
@@ -3159,7 +3168,7 @@ fn bind(b: &Built) -> Result<Bound, Failure> {
 /// The restore records live there too.
 fn plans_folder(s: &Services, make: bool) -> Result<Option<guard::OwnFolder>, Failure> {
     if make {
-        s.ready();
+        s.ready()?;
     }
     match guard::own_folder(&s.paths.local_data, &["plans"], make) {
         Ok(f) => Ok(Some(f)),
@@ -3193,6 +3202,8 @@ fn prune_plans(plans: &guard::OwnFolder, now_ms: i64) {
 /// replacing (`OwnFolder::write`: a temporary file by the held folder's handle, renamed by it).
 fn save_plan(b: &Built, bound: &Bound, allow: Option<crate::job::Allowance>, s: &Services) -> Result<(String, i64), Failure> {
     let unsaved = |d: String| Failure::new("io", "The plan could not be saved, so it has no plan_id; nothing was changed.").with_state("not_saved").with_detail(d);
+    // A link at the data folder is refused as itself (`link`), not as a plan that failed to save.
+    s.ready()?;
     let plans = plans_folder(s, true).map_err(|f| unsaved(f.message.clone()))?.ok_or_else(|| unsaved("no plans folder".into()))?;
     let now = (s.now_ms)();
     prune_plans(&plans, now);
@@ -4874,7 +4885,7 @@ fn hold_sides(job: &Job, src_c: &Checked, dst_c: &Checked) -> Result<Holds, Fail
 /// missing (as the engine makes it), no link of any kind in it.
 fn hold_data(id: &str, s: &Services) -> Result<guard::OwnFolder, Failure> {
     let path = s.data_dir(id);
-    s.ready();
+    s.ready()?;
     let f = match guard::own_folder(&s.paths.local_data, &["jobs", id], true) {
         Ok(f) => f,
         Err(guard::WalkRefusal::Link) => return Err(Failure::refused("The job's own data folder leads elsewhere through a link, so nothing was done.", "data_link").with_path(&path)),
@@ -6800,7 +6811,7 @@ fn start_run(q: &RunLine, call: &Call, s: &Services) -> Result<J, Failure> {
     let line = core::command_line(call.parsed(), &call.world.cwd);
     let args = |_: &str, _: &Path| line.clone();
     let place = out.map(|o| (o.path.as_path(), call.overwrite));
-    s.ready();
+    s.ready()?;
     let st = cli_runs::start(&cfg, &host, cli_runs::Detach { place, stamp: stamp(s), first: &first, args: &args })?;
     let file = shown_out.unwrap_or_else(|| st.file.clone());
     let (file_text, lossy) = core::lossy_os(file.as_os_str());

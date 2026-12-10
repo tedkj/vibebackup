@@ -285,8 +285,7 @@ Get the installer from [Releases](https://github.com/tedkj/vibebackup/releases) 
 [getvibeware.com](https://getvibeware.com). It installs for your user only, without admin rights.
 The installer, the uninstaller, `VibeBackup.exe` and `VibeBackup-cli.exe` are code signed by
 "Open Source Developer Ted Kenneth Johansen" (the
-certificate's name; right-click the file, Properties › Digital Signatures). The certificate is
-new, so Windows SmartScreen may still warn before it runs. Compare the installer's SHA-256 with
+certificate's name; right-click the file, Properties › Digital Signatures). Compare the installer's SHA-256 with
 the one in `SHA256SUMS.txt` on the release page:
 
 ```powershell

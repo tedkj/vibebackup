@@ -334,7 +334,7 @@ impl App {
         let (zone, now, data) = (self.env.zone.clone(), self.now(), self.data_dir(&j.id));
         // The job's run lock, held until the restore is done: no run of the job in another
         // process, and no other restore of it, writes into the backup meanwhile.
-        let lock = match crate::instance::lock_run(&data) {
+        let lock = match crate::instance::lock_run(&data, self.locks()) {
             Ok(l) => l,
             Err(e) if crate::instance::busy(&e) => {
                 self.toast(format!("{} is busy right now (another restore of it, or its lock is in use elsewhere). Wait until it ends, then restore.", j.name), ToastKind::Info);

@@ -33,6 +33,13 @@ pub struct Job {
     /// The user said "use it anyway" for a destination that has files but no marker of this
     /// job: the next run claims it (writes the marker) instead of refusing.
     pub adopt: bool,
+    /// The PC a portable copy saved the job on (Windows' MachineGuid, `portable::machine_id`);
+    /// empty for an installed copy's job. On another PC the job does not run on its schedule
+    /// until it is run once by hand there, which makes it that PC's: a folder such as
+    /// `C:\Users\...` is another folder there, and a mirror would carry its removals into the
+    /// backup.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub machine: String,
 }
 
 impl Default for Job {
@@ -50,7 +57,37 @@ impl Default for Job {
             hour_tolerance: false,
             created: 0,
             adopt: false,
+            machine: String::new(),
         }
+    }
+}
+
+impl Job {
+    /// The job as jobs.json keeps it: a folder on the portable copy's own drive as `?:\...`
+    /// (`portable::keep_root`), every other one as typed.
+    pub fn kept(&self, drive: Option<char>) -> Job {
+        let keep = |p: &Path| match p.to_str() {
+            Some(s) => PathBuf::from(crate::portable::keep_root(s, drive)),
+            None => p.to_path_buf(),
+        };
+        Job { source: keep(&self.source), dest: keep(&self.dest), ..self.clone() }
+    }
+
+    /// The job as read from jobs.json: a folder kept as `?:\...` on the drive the copy is on now
+    /// (left as kept when the copy has no drive letter: it is then not found, and said so).
+    pub fn resolved(mut self, drive: Option<char>) -> Job {
+        for root in [&mut self.source, &mut self.dest] {
+            if let Some(path) = root.to_str().and_then(|k| crate::portable::resolve_root(k, drive)) {
+                *root = path;
+            }
+        }
+        self
+    }
+
+    /// Saved by a portable copy on another PC than `here` (this PC's id; None: unknown, or an
+    /// installed copy, which never asks).
+    pub fn from_another_pc(&self, here: Option<&str>) -> bool {
+        !self.machine.is_empty() && here.is_some_and(|h| h != self.machine)
     }
 }
 
@@ -443,11 +480,26 @@ pub struct Jobs {
     path: PathBuf,
     /// The last load could not read the file: saving now would replace the user's list.
     unreadable: std::cell::Cell<bool>,
+    /// A portable copy's drive: its folders there are kept as `?:\...` (`Job::kept`).
+    drive: Option<char>,
+    /// A portable copy that cannot write its folder: the list is read, never written, and a
+    /// damaged one is left where it is.
+    memory_only: bool,
 }
 
 impl Jobs {
     pub fn new(path: PathBuf) -> Jobs {
-        Jobs { path, unreadable: Default::default() }
+        Jobs::portable(path, None, false)
+    }
+
+    /// A portable copy's list (`drive`: the exe's drive letter; `memory_only`: its folder cannot
+    /// be written).
+    pub fn portable(path: PathBuf, drive: Option<char>, memory_only: bool) -> Jobs {
+        Jobs { path, unreadable: Default::default(), drive, memory_only }
+    }
+
+    pub fn is_memory_only(&self) -> bool {
+        self.memory_only
     }
 
     /// The jobs, and a line for the user when the file was damaged (kept aside). An error: the
@@ -468,7 +520,8 @@ impl Jobs {
         self.unreadable.set(false);
         // Not UTF-8 is damage like bad JSON: kept aside, not dropped.
         match std::str::from_utf8(&bytes).ok().and_then(|t| serde_json::from_str::<Vec<Job>>(t).ok()) {
-            Some(v) => Ok((v.into_iter().map(Self::tidy).collect(), None)),
+            Some(v) => Ok((v.into_iter().map(|j| Self::tidy(j).resolved(self.drive)).collect(), None)),
+            None if self.memory_only => Ok((Vec::new(), Some(format!("The job list ({}) could not be read, and this copy cannot write its folder: no jobs are shown.", self.path.display())))),
             None => {
                 let keep = self.path.with_extension("json.broken");
                 let _ = std::fs::rename(&self.path, &keep);
@@ -495,7 +548,11 @@ impl Jobs {
         if self.unreadable.get() {
             return Err(std::io::Error::other("the job list on disk could not be read, so nothing is saved over it"));
         }
-        crate::prefs::write_atomic(&self.path, &serde_json::to_vec_pretty(jobs).unwrap())
+        if self.memory_only {
+            return Ok(());
+        }
+        let kept: Vec<Job> = jobs.iter().map(|j| j.kept(self.drive)).collect();
+        crate::prefs::write_atomic(&self.path, &serde_json::to_vec_pretty(&kept).unwrap())
     }
 }
 

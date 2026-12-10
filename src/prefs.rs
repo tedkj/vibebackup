@@ -42,6 +42,9 @@ pub struct Store<T> {
     waker: Waker,
     /// Writing threads started by `change` and not finished (`drain` waits for them).
     busy: Arc<AtomicUsize>,
+    /// Reads the file and never writes it (a portable copy whose folder cannot be written): the
+    /// changes stay in memory, on top of what was read, until the app closes.
+    memory_only: bool,
 }
 
 impl<T> Clone for Store<T> {
@@ -57,6 +60,7 @@ impl<T> Clone for Store<T> {
             went_bad: self.went_bad.clone(),
             waker: self.waker.clone(),
             busy: self.busy.clone(),
+            memory_only: self.memory_only,
         }
     }
 }
@@ -128,7 +132,18 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
             went_bad: Default::default(),
             waker: Default::default(),
             busy: Default::default(),
+            memory_only: false,
         }
+    }
+
+    /// A store that reads `path` and never writes it (nor sets a garbled one aside): a portable
+    /// copy in a folder it cannot write to. Changes last until the app closes.
+    pub fn memory_only(path: PathBuf) -> Store<T> {
+        Store { memory_only: true, ..Store::new(path) }
+    }
+
+    pub fn is_memory_only(&self) -> bool {
+        self.memory_only
     }
 
     pub fn path(&self) -> &Path {
@@ -147,8 +162,11 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
                 None => match std::fs::read(&self.path) {
                     Ok(b) => {
                         let v = serde_json::from_slice(&b).unwrap_or_else(|_| {
-                            self.broken.store(true, Ordering::SeqCst);
-                            self.noted.store(true, Ordering::SeqCst);
+                            // Memory only: a garbled file is never set aside, so nothing is said.
+                            if !self.memory_only {
+                                self.broken.store(true, Ordering::SeqCst);
+                                self.noted.store(true, Ordering::SeqCst);
+                            }
                             T::default()
                         });
                         *own = Some(v.clone());
@@ -220,7 +238,8 @@ impl<T: Serialize + DeserializeOwned + Default + Clone + Send + 'static> Store<T
     pub fn flush(&self) {
         let _w = lock(&self.write);
         let n = lock(&self.changes).len();
-        if n == 0 {
+        // Memory only: the changes stay where `load` puts them on, nothing is read or written.
+        if n == 0 || self.memory_only {
             return;
         }
         let base = match std::fs::read(&self.path) {

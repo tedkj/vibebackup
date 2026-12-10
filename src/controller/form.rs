@@ -78,7 +78,8 @@ impl App {
 
     /// The New backup dialog, with the defaults.
     pub(crate) fn new_job(&self) {
-        let first = self.jobs.borrow().is_empty() && !self.prefs.load().autostart_asked;
+        // A portable copy never asks: it never starts with Windows.
+        let first = !self.env.place.portable() && self.jobs.borrow().is_empty() && !self.prefs.load().autostart_asked;
         self.fill_form(&Job::default(), None);
         self.with_form(|f| {
             f.set_show_autostart(first);
@@ -548,6 +549,12 @@ impl App {
         let needed = job::check(&j, &others, false, Some(&probe)).confirm.is_some();
         j.adopt = needed && confirmed;
         let editing = self.form.borrow().editing.clone();
+        // A job whose folders are chosen here is saved with this PC when portable; an edit that
+        // keeps them keeps the job's PC (one from another PC waits for its Run here).
+        let base = editing.as_deref().and_then(|id| self.job(id));
+        if base.is_none_or(|b| b.source != j.source || b.dest != j.dest) {
+            j.machine = self.saved_on();
+        }
         let now = self.now();
         match editing {
             None => {

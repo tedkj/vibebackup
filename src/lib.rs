@@ -21,6 +21,7 @@ pub mod instance;
 pub mod job;
 pub mod launch;
 pub mod plan;
+pub mod portable;
 pub mod prefs;
 pub mod run;
 pub mod scan;

@@ -157,10 +157,17 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     }
     let tray_only = args.iter().any(|a| a == "--tray");
+    // Portable (a removable disk, or a file named `portable` beside the exe): the folders beside
+    // the exe, a single-instance name of that folder's own (a portable copy runs beside an
+    // installed one, each over its own jobs), and the Run key never touched.
+    let exe = vibebackup::portable::final_path(&std::env::current_exe().unwrap_or_default());
     #[allow(unused_mut)]
-    let mut paths = vibebackup::host::paths();
+    let mut place = vibebackup::portable::detect(&exe);
     #[allow(unused_mut)]
-    let mut name = instance::NAME.to_string();
+    let (mut paths, mut name) = match place.dir() {
+        Some(d) => (vibebackup::portable::paths(d), vibebackup::portable::instance_name(instance::NAME, d)),
+        None => (vibebackup::host::paths(), instance::NAME.to_string()),
+    };
     #[allow(unused_mut)]
     let mut autostart = vibebackup::autostart::Autostart::real();
     // For measurements and live checks: the app's folders, its single-instance name and its
@@ -168,6 +175,7 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(feature = "dev-hooks")]
     if let Some(home) = std::env::var_os("VIBEBACKUP_DEV_HOME") {
         (paths, name, autostart) = vibebackup::host::dev_overrides(&PathBuf::from(home));
+        place = vibebackup::portable::Mode::Installed;
     }
     // The probe hands back the value it was asked about, and `main` goes on with that one only: the
     // old binding is gone (`dev_probe`).
@@ -183,7 +191,14 @@ fn main() -> Result<(), slint::PlatformError> {
     // just leaves. A lock that cannot be taken for any other reason is said, at login too:
     // a login start waits a little longer for a program that has the file open.
     let wait = Duration::from_secs(if tray_only { 5 } else { 1 });
-    let (inst, app_lock) = match instance::begin(&name, &paths.local_data, !tray_only, wait) {
+    // A portable copy's lock is a plain file beside the exe; one whose folder cannot be written
+    // takes none (it writes nothing).
+    let locks = match &place {
+        vibebackup::portable::Mode::Installed => Some(instance::Locks::Profile),
+        vibebackup::portable::Mode::Portable { .. } => Some(instance::Locks::Plain),
+        vibebackup::portable::Mode::ReadOnly { .. } => None,
+    };
+    let (inst, app_lock) = match instance::begin(&name, &paths.local_data, locks, !tray_only, wait) {
         Begin::Run(i, l) => (i, l),
         Begin::Running(reach) => {
             dev_log(&format!("already running: {reach:?}"));
@@ -228,6 +243,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }),
         step_hook: None,
         about: vibebackup::controller::About::system(fetch),
+        place,
     };
     let app = App::new(env);
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));

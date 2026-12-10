@@ -424,7 +424,9 @@ Var Lost
 !macroend
 
 ; Settings (%APPDATA%\com.tedkj.vibebackup) and local state (%LOCALAPPDATA%\com.tedkj.vibebackup)
-; stay: a reinstall finds them where they were.
+; stay: a reinstall finds them where they were. An install on a removable disk, or one with a
+; file named `portable` beside the exe, runs portable, so its files are in ${NAME}-data beside the
+; exe: they stay too, and the uninstaller says where.
 Section "Uninstall"
   ; The check is the act: each exe and old copy is held (nothing can start it from then on) and
   ; marked for deletion; only when all six are held and marked are the handles closed, which
@@ -517,4 +519,8 @@ Section "Uninstall"
   ; Start with Windows pointed at the exe just removed.
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${NAME}"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  ${If} ${FileExists} "$INSTDIR\${NAME}-data\*.*"
+    DetailPrint "Your settings, jobs and run history were kept in $INSTDIR\${NAME}-data."
+    MessageBox MB_OK|MB_ICONINFORMATION "${NAME} is uninstalled. Your settings, jobs and run history were kept in $INSTDIR\${NAME}-data. Your backups are where you put them. Delete that folder if you don't need it any more." /SD IDOK
+  ${EndIf}
 SectionEnd

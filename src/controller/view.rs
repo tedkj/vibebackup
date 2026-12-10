@@ -144,6 +144,7 @@ impl App {
         for p in self.take_pending() {
             self.toast(p, ToastKind::Error);
         }
+        self.tell_read_only();
         if self.prefs.take_broken() {
             self.toast("prefs.json could not be read: the settings are back to their defaults, and the old file will be kept as prefs.json.broken", ToastKind::Error);
         }
@@ -205,7 +206,7 @@ impl App {
         });
         on!(self, ui, on_run_job, |a, i| {
             if let Some(j) = a.job_at(i) {
-                a.start(&j.id)
+                a.run_now(&j.id)
             }
         });
         on!(self, ui, on_cancel_job, |a, i| {
@@ -227,7 +228,7 @@ impl App {
         on!(self, ui, on_back, |a| a.close_detail());
         on!(self, ui, on_detail_run, |a| {
             if let Some(id) = a.detail_job() {
-                a.start(&id)
+                a.run_now(&id)
             }
         });
         on!(self, ui, on_detail_cancel, |a| {
@@ -376,7 +377,8 @@ impl App {
         self.blind_told.borrow_mut().remove(id);
         self.recent.borrow_mut().remove(id);
         self.waiting.borrow_mut().remove(id);
-        if !running {
+        // A read-only copy forgets the job until it closes: its history stays with the saved list.
+        if !running && !self.env.place.read_only() {
             let _ = crate::job::remove_job_dir(&self.env.local, id);
         }
         if self.detail_job().as_deref() == Some(id) {
@@ -414,7 +416,8 @@ impl App {
         ui.set_status_running(self.running_count() > 0);
         ui.set_status_can_run(jobs.iter().any(|j| !self.is_running(&j.id) && !self.state(&j.id).paused));
         ui.set_autostart_on(self.env.autostart.enabled());
-        ui.set_status_left(crate::format::shown(&self.note.borrow()).into());
+        let note = crate::format::shown(&self.note.borrow());
+        ui.set_status_left(if self.env.place.portable() && !note.is_empty() { format!("Portable · {note}") } else { note }.into());
         ui.set_status_right(match jobs.len() {
             0 => SharedString::new(),
             1 => "1 backup".into(),

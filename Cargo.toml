@@ -81,6 +81,7 @@ windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
 ] }
 
 [build-dependencies]

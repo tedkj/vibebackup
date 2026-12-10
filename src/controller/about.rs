@@ -83,12 +83,15 @@ pub(crate) fn rows_of(rows: &Rows) -> Vec<CheckRow> {
 }
 
 impl App {
-    /// A window that was just made: About's version line (VibeBackup is always installed: it has
-    /// no portable mode), and the check's rows and state as they stand.
+    /// A window that was just made: About's version line (installed, or portable), the portable
+    /// chip and its tip, and the check's rows and state as they stand.
     pub(crate) fn show_about(&self, ui: &AppWindow) {
         ui.set_check_rows(ModelRc::from(self.check_rows.clone()));
         let bits = if cfg!(target_pointer_width = "64") { "64-bit" } else { "32-bit" };
-        ui.set_about_line(format!("version {} · {bits} · installed for you", crate::VERSION).into());
+        let how = if self.env.place.portable() { "portable" } else { "installed for you" };
+        ui.set_about_line(format!("version {} · {bits} · {how}", crate::VERSION).into());
+        ui.set_portable(self.env.place.portable());
+        ui.set_portable_tip(self.portable_tip().into());
         ui.set_checking(self.check_rx.borrow().is_some());
         ui.set_checked(self.checked.get());
     }
@@ -110,8 +113,10 @@ impl App {
         }
         let about = &self.env.about;
         let (inspect, fetch, release) = (about.inspect.clone(), about.fetch.clone(), about.release.clone());
+        let installed = !self.env.place.portable();
         std::thread::spawn(move || {
-            let local = inspect(&true);
+            // An installed copy has its uninstaller checked too; a portable one, its exe alone.
+            let local = inspect(&installed);
             // The exe updated or replaced under this one while it ran: nothing to compare.
             let rows = if local.replaced {
                 crate::check::replaced_rows(&release, &local)

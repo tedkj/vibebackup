@@ -37,7 +37,7 @@ pub fn inspect_from(started: Option<(u32, u64)>, exe: &Path, installed: bool) ->
 /// process was started by even when its file is renamed, so after an update this names the new
 /// exe, not the running one.
 pub fn own_exe() -> std::path::PathBuf {
-    crate::host::final_path(&std::env::current_exe().unwrap_or_default())
+    crate::portable::final_path(&std::env::current_exe().unwrap_or_default())
 }
 
 /// A file's identity: its volume's serial number and its file index. It stays with the file

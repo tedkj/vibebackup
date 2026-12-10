@@ -446,8 +446,14 @@ pub type WriteFn = Box<core::Writer>;
 /// What the commands use from the outside world: the real ones in `main`, fakes in the tests.
 pub struct Services {
     /// The app's own folders (`folders`): jobs.json in `config`, each job's state, history and run
-    /// lock in `local_data\jobs\<id>`; nothing is written into any.
+    /// lock in `local_data\jobs\<id>`; jobs.json is never written.
     pub paths: crate::host::Paths,
+    /// A portable copy's exe folder: its `VibeBackup-data` is made right before the first write
+    /// (`ready`), and its jobs' folders on its own drive are read from `?:\...` (`drive`).
+    pub portable: Option<PathBuf>,
+    /// The other place the window's folders could be (installed or portable): protected as the
+    /// app's own too.
+    pub also: Vec<PathBuf>,
     /// `--out`: the file written whole or not at all (`cli_guard::write_output`).
     pub write: WriteFn,
     /// What is at a path now (`cli_guard::probe`), asked only of a path the path rule took.
@@ -506,11 +512,13 @@ fn dev_limits() -> (Option<Duration>, u64) {
 
 impl Services {
     /// The real services: Windows' own tables and zone, these folders.
-    pub fn system(paths: crate::host::Paths) -> Services {
+    pub fn system(home: Home) -> Services {
         let elevated = guard::elevation();
         let (max_override, entry_cap) = dev_limits();
         Services {
-            paths,
+            paths: home.paths,
+            portable: home.portable,
+            also: home.also,
             write: Box::new(guard::write_output),
             probe: Box::new(guard::probe),
             connected: Box::new(guard::session_servers),
@@ -531,6 +539,27 @@ impl Services {
 
     fn data_dir(&self, id: &str) -> PathBuf {
         crate::job::job_dir(&self.paths.local_data, id)
+    }
+
+    /// Every folder of the app's own: this copy's two, and the other place's.
+    fn own(&self) -> Vec<PathBuf> {
+        let mut own = vec![self.paths.config.clone(), self.paths.local_data.clone()];
+        own.extend(self.also.iter().cloned());
+        own
+    }
+
+    /// A portable copy's drive letter (`Job::resolved`).
+    pub fn drive(&self) -> Option<char> {
+        self.portable.as_deref().and_then(crate::portable::drive_of)
+    }
+
+    /// A fresh portable copy has no `VibeBackup-data` yet, and the shared guard (and the run
+    /// machinery) makes only the folders from the data folder down: right before a write into it,
+    /// the one above is made. A stick that cannot be written fails in the guard, with its own answer.
+    fn ready(&self) {
+        if let Some(dir) = &self.portable {
+            let _ = crate::portable::make_data_root(dir);
+        }
     }
 }
 
@@ -568,20 +597,40 @@ fn saved<'a>(jobs: &[Job], s: &'a Services) -> Saved<'a> {
     Saved { servers, svc: s }
 }
 
-/// The app's own folders, as the window has them (`host::paths_unverified`: named without Windows
-/// checking them, so a profile redirected to a share is never contacted to find them; their text
-/// is judged where they are used: the guard's `protected_on_pc`), or a dev home's in a dev-hooks
-/// build with VIBEBACKUP_DEV_HOME set, exactly as the window's `main` takes it
-/// (`host::dev_overrides`).
-pub fn folders() -> crate::host::Paths {
+/// Where the window keeps its files, and the other place it could keep them.
+#[derive(Clone, Debug)]
+pub struct Home {
+    /// The app's folders (`host::paths_unverified`, a portable copy's beside its exe, or a dev
+    /// home's).
+    pub paths: crate::host::Paths,
+    /// A portable copy's exe folder.
+    pub portable: Option<PathBuf>,
+    /// The other place the window's folders could be (installed or portable): never written into.
+    pub also: Vec<PathBuf>,
+}
+
+/// The app's own folders, as the window takes them: the profile's (`host::paths_unverified`: named
+/// without Windows checking them, so a profile redirected to a share is never contacted to find
+/// them; their text is judged where they are used: the guard's `protected_on_pc`), or a portable
+/// copy's beside the exe (a `portable` file there, or a removable disk: `portable::portable_dir`,
+/// which writes nothing, so no probe file), or a dev home's in a dev-hooks build with
+/// VIBEBACKUP_DEV_HOME set, exactly as the window's `main` takes it (`host::dev_overrides`).
+pub fn folders() -> Home {
+    let exe = crate::portable::final_path(&std::env::current_exe().unwrap_or_default());
+    let installed = crate::host::paths_unverified();
+    let portable = crate::portable::portable_dir(&exe);
+    let beside = exe.parent().map(crate::portable::paths);
     #[allow(unused_mut)]
-    let mut p = crate::host::paths_unverified();
+    let mut home = match portable {
+        Some(d) => Home { paths: crate::portable::paths(&d), portable: Some(d), also: vec![installed.config, installed.local_data] },
+        None => Home { paths: installed, portable: None, also: beside.map(|b| vec![b.config, b.local_data]).unwrap_or_default() },
+    };
     // Live checks only: a dev home stands in for the profile's folders. Never in a shipped build.
     #[cfg(feature = "dev-hooks")]
-    if let Some(home) = std::env::var_os("VIBEBACKUP_DEV_HOME").map(PathBuf::from) {
-        p = crate::host::dev_overrides(&home).0;
+    if let Some(h) = std::env::var_os("VIBEBACKUP_DEV_HOME").map(PathBuf::from) {
+        home = Home { paths: crate::host::dev_overrides(&h).0, portable: None, also: Vec::new() };
     }
-    p
+    home
 }
 
 /// This PC's own names, from Windows (no lookup: these are its own settings).
@@ -794,7 +843,7 @@ pub fn execute(args: &[OsString], s: &Services) -> (String, i32) {
     let write: &core::Writer = &*s.write;
     // The own folders not on this PC are never opened; an output into one is refused by its text
     // (the guard's `protected_on_pc` and core's `off_pc_refusal`).
-    let (protected, off_pc) = guard::protected_on_pc(&[s.paths.config.clone(), s.paths.local_data.clone()], s.protect_system);
+    let (protected, off_pc) = guard::protected_on_pc(&s.own(), s.protect_system);
     let world = core::World { places: s, probe: &*s.probe, write, protected, elevated: s.elevated, cwd: s.cwd.clone() };
     if let Some(refused) = core::off_pc_refusal(&APP, args, &world, &off_pc) {
         return refused;
@@ -905,7 +954,7 @@ fn read_jobs(s: &Services) -> JobsFile {
                 v.into_iter()
                     .map(|mut j| {
                         j.schedule = j.schedule.sane();
-                        j
+                        j.resolved(s.drive())
                     })
                     .collect(),
             ),
@@ -3109,6 +3158,9 @@ fn bind(b: &Built) -> Result<Bound, Failure> {
 /// as its part: no link from the data folder down). None: there is none yet (and `make` is false).
 /// The restore records live there too.
 fn plans_folder(s: &Services, make: bool) -> Result<Option<guard::OwnFolder>, Failure> {
+    if make {
+        s.ready();
+    }
     match guard::own_folder(&s.paths.local_data, &["plans"], make) {
         Ok(f) => Ok(Some(f)),
         Err(guard::WalkRefusal::Missing { .. }) if !make => Ok(None),
@@ -4822,6 +4874,7 @@ fn hold_sides(job: &Job, src_c: &Checked, dst_c: &Checked) -> Result<Holds, Fail
 /// missing (as the engine makes it), no link of any kind in it.
 fn hold_data(id: &str, s: &Services) -> Result<guard::OwnFolder, Failure> {
     let path = s.data_dir(id);
+    s.ready();
     let f = match guard::own_folder(&s.paths.local_data, &["jobs", id], true) {
         Ok(f) => f,
         Err(guard::WalkRefusal::Link) => return Err(Failure::refused("The job's own data folder leads elsewhere through a link, so nothing was done.", "data_link").with_path(&path)),
@@ -6217,7 +6270,7 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
         if share_root(&to_text_key).is_some_and(|(srv, _)| this_pc_server(&srv, &s.this_pc)) {
             return Err(Failure::refused("The --to folder is a network share on this PC itself, so it was not opened.", "this_pc_share").with_path(given));
         }
-        let (protected, _) = guard::protected_on_pc(&[s.paths.config.clone(), s.paths.local_data.clone()], s.protect_system);
+        let (protected, _) = guard::protected_on_pc(&s.own(), s.protect_system);
         guard::check_output_folder(&to_c, &protected, &*s.probe).map_err(|r| core::path_refusal(&APP, "--to folder", given, r))?;
         let net = on_share(&to_c.shown());
         let target = if net {
@@ -6545,7 +6598,7 @@ fn run_file_place(p: &Path, s: &Services) -> Result<Checked, Failure> {
             };
         }
     }
-    let (protected, _) = guard::protected_on_pc(&[s.paths.config.clone(), s.paths.local_data.clone()], s.protect_system);
+    let (protected, _) = guard::protected_on_pc(&s.own(), s.protect_system);
     guard::check_output(&c, &[".json"], true, &protected, &*s.probe).map_err(refused)?;
     Ok(c)
 }
@@ -6747,6 +6800,7 @@ fn start_run(q: &RunLine, call: &Call, s: &Services) -> Result<J, Failure> {
     let line = core::command_line(call.parsed(), &call.world.cwd);
     let args = |_: &str, _: &Path| line.clone();
     let place = out.map(|o| (o.path.as_path(), call.overwrite));
+    s.ready();
     let st = cli_runs::start(&cfg, &host, cli_runs::Detach { place, stamp: stamp(s), first: &first, args: &args })?;
     let file = shown_out.unwrap_or_else(|| st.file.clone());
     let (file_text, lossy) = core::lossy_os(file.as_os_str());

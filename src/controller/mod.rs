@@ -67,7 +67,18 @@ pub struct Env {
     pub step_hook: Option<StepHook>,
     /// About's link and its install check (`about`); the tests hand in fakes.
     pub about: About,
+    /// Installed, or a portable copy (and whether its folder can be written).
+    pub place: crate::portable::Mode,
 }
+
+/// What a portable copy still leaves on a PC (the chip's tip).
+const PORTABLE_TRACE: &str = "Nothing goes to this PC's profile or registry but the backups you make, and Windows still records that a program ran (Prefetch, recent-programs lists) and the folders you pick.";
+
+/// A portable copy whose folder cannot be written, said once when the window first opens.
+const READ_ONLY: &str = "Portable, read-only: settings and jobs will not be kept, and backups don't run from here.";
+
+/// A job a portable copy saved on another PC, on its card: it waits for a run by hand here.
+pub const FROM_ANOTHER_PC: &str = "Made on another PC: runs on its schedule once you run it here";
 
 pub(crate) enum Msg {
     Ran { job: String, out: run::Output },
@@ -179,6 +190,11 @@ pub struct App {
     checked: Cell<bool>,
     check_rows: Rc<slint::VecModel<crate::CheckRow>>,
     check_timer: slint::Timer,
+    /// This PC's id when portable (`portable::machine_id`): a job saved on another PC waits for a
+    /// run by hand here (`Job::from_another_pc`). None when installed.
+    here: Option<String>,
+    /// The read-only toast was shown.
+    told_read_only: Cell<bool>,
 }
 
 pub(crate) fn key_of(path: &Path) -> String {
@@ -199,9 +215,14 @@ pub(crate) struct Standing {
 impl App {
     pub fn new(env: Env) -> Rc<App> {
         let (tx, rx) = channel();
-        let prefs = prefs::Store::new(env.config.join("prefs.json"));
+        let prefs = if env.place.read_only() { prefs::Store::memory_only(env.config.join("prefs.json")) } else { prefs::Store::new(env.config.join("prefs.json")) };
         prefs.set_waker(env.wake.clone());
-        let store = Jobs::new(env.config.join("jobs.json"));
+        let file = env.config.join("jobs.json");
+        let store = match &env.place {
+            crate::portable::Mode::Installed => Jobs::new(file),
+            m => Jobs::portable(file, m.dir().and_then(crate::portable::drive_of), m.read_only()),
+        };
+        let here = if env.place.portable() { crate::portable::machine_id() } else { None };
         Rc::new_cyclic(|me| App {
             env,
             me: me.clone(),
@@ -240,7 +261,42 @@ impl App {
             checked: Cell::new(false),
             check_rows: Rc::new(slint::VecModel::from(about::rows_of(&crate::check::Rows::idle()))),
             check_timer: slint::Timer::default(),
+            here,
+            told_read_only: Cell::new(false),
         })
+    }
+
+    /// How this copy holds its lock files: plain ones beside a portable exe.
+    pub(crate) fn locks(&self) -> crate::instance::Locks {
+        if self.env.place.portable() { crate::instance::Locks::Plain } else { crate::instance::Locks::Profile }
+    }
+
+    /// This PC's id when portable (None when installed).
+    pub(crate) fn here(&self) -> Option<&str> {
+        self.here.as_deref()
+    }
+
+    /// The PC a job whose folders are chosen now is saved on: this one when portable, none when
+    /// installed.
+    pub(crate) fn saved_on(&self) -> String {
+        self.here.clone().unwrap_or_default()
+    }
+
+    /// The read-only toast, once, when the window first opens.
+    pub(crate) fn tell_read_only(&self) {
+        if self.env.place.read_only() && !self.told_read_only.replace(true) {
+            self.toast(READ_ONLY, ToastKind::Info);
+        }
+    }
+
+    /// The chip's tip: where a portable copy keeps its files, and what Windows still records.
+    pub(crate) fn portable_tip(&self) -> String {
+        let data = self.env.place.dir().map(|d| d.join(crate::portable::DATA).display().to_string()).unwrap_or_default();
+        match &self.env.place {
+            crate::portable::Mode::Portable { .. } => format!("Settings and jobs are kept in {data}. A portable copy never starts with Windows: its jobs run on their schedule while it is open. {PORTABLE_TRACE}"),
+            crate::portable::Mode::ReadOnly { .. } => format!("{data} cannot be written: settings and jobs are kept until VibeBackup closes, and backups don't run from here. {PORTABLE_TRACE}"),
+            crate::portable::Mode::Installed => String::new(),
+        }
     }
 
     pub(crate) fn next_seq(&self) -> u64 {
@@ -264,7 +320,8 @@ impl App {
     /// not running, a minute from now).
     pub fn boot(&self) {
         self.load_jobs(false);
-        if self.env.autostart.enabled() {
+        // A portable copy never writes the Run key, nor points it at itself.
+        if !self.env.place.portable() && self.env.autostart.enabled() {
             self.env.autostart.repair();
         }
         self.reread_soon(REREADS);
@@ -372,7 +429,9 @@ impl App {
             for f in &changes {
                 f(&mut st);
             }
-            let _ = job::save_state(&dir, &st);
+            if !self.env.place.read_only() {
+                let _ = job::save_state(&dir, &st);
+            }
         }
         self.states.borrow_mut().insert(j.id.clone(), st);
         let mut h = history.unwrap_or_default();
@@ -408,7 +467,8 @@ impl App {
             let mut states = self.states.borrow_mut();
             let st = states.entry(id.to_string()).or_default();
             f(st);
-            if !blind {
+            // A read-only copy keeps its job states in memory only.
+            if !blind && !self.env.place.read_only() {
                 let _ = job::save_state(&self.data_dir(id), st);
             }
         }
@@ -484,6 +544,11 @@ impl App {
             if next != st.next {
                 self.plan_next(&j.id, next);
             }
+            // Nothing runs from a folder that cannot be written, and a job saved on another PC
+            // waits for a run by hand here.
+            if self.env.place.read_only() || j.from_another_pc(self.here()) {
+                continue;
+            }
             if next.is_some_and(|n| n <= now) && !self.is_running(&j.id) {
                 let blind = self.blind.borrow().get(&j.id).cloned();
                 match blind {
@@ -504,6 +569,9 @@ impl App {
             return;
         }
         let Some(j) = self.job(id) else { return };
+        if self.env.place.read_only() {
+            return self.say(format!("{} was not started: this copy's folder cannot be written, so backups don't run from here.", j.name));
+        }
         let volume = key_of(&j.dest);
         let free = {
             let a = self.active.borrow();
@@ -517,7 +585,7 @@ impl App {
         // Held while the run writes: a restore of this job (here or in another process) and
         // another process's run of it never write at the same time. Not taken: not
         // started; a due run is tried again at the next beat.
-        let lock = match crate::instance::lock_run(&self.data_dir(id)) {
+        let lock = match crate::instance::lock_run(&self.data_dir(id), self.locks()) {
             Ok(l) => l,
             Err(e) => {
                 self.say(if crate::instance::busy(&e) {
@@ -566,14 +634,35 @@ impl App {
         self.refresh();
     }
 
-    /// "Back up now": every job that is not paused.
+    /// "Back up now": every job that is not paused (a job saved on another PC waits for its own
+    /// Run here).
     pub fn run_all(&self) {
-        let ids: Vec<String> = self.jobs.borrow().iter().map(|j| j.id.clone()).collect();
+        let ids: Vec<String> = self.jobs.borrow().iter().filter(|j| !j.from_another_pc(self.here())).map(|j| j.id.clone()).collect();
         for id in ids {
             if !self.state(&id).paused {
                 self.start(&id);
             }
         }
+    }
+
+    /// A job's own Run, pressed: a job saved on another PC becomes this PC's (it runs on its
+    /// schedule from now on), then it runs.
+    pub fn run_now(&self, id: &str) {
+        self.adopt(id);
+        self.start(id);
+    }
+
+    /// A job a portable copy saved on another PC becomes this PC's, and is saved so.
+    fn adopt(&self, id: &str) {
+        let Some(here) = self.here.clone() else { return };
+        let mine = self.job(id).is_some_and(|j| j.from_another_pc(Some(&here)));
+        if !mine {
+            return;
+        }
+        if let Some(j) = self.jobs.borrow_mut().iter_mut().find(|j| j.id == id) {
+            j.machine = here;
+        }
+        let _ = self.save_jobs();
     }
 
     /// Pause stops the schedule (and a run in progress, between files); resume picks it up,
@@ -608,7 +697,7 @@ impl App {
         let Some(r) = self.last(id).filter(|r| r.result == Outcome::Held) else { return };
         let allow = job::Allowance { remove: r.would_remove, replace: r.would_replace };
         self.set_state(id, move |s| s.allow = Some(allow));
-        self.start(id);
+        self.run_now(id);
     }
 
     /// Take in what the workers sent, start queued runs, and show the result.
@@ -764,6 +853,9 @@ impl App {
         }
         if self.queue.borrow().iter().any(|q| q == &j.id) {
             return "Waiting for its turn".into();
+        }
+        if j.from_another_pc(self.here()) {
+            return FROM_ANOTHER_PC.into();
         }
         if self.waiting.borrow().contains_key(&j.id) {
             return match st.next {

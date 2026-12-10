@@ -456,28 +456,79 @@ fn lock_file(path: &Path, me: Option<&User>) -> std::io::Result<Lock> {
 
 // ---- End of the shared part. ----
 
+/// How this copy holds its lock files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Locks {
+    /// An installed copy: the file stays in the profile, this user's own (`lock_file`).
+    #[default]
+    Profile,
+    /// A portable copy: a plain file in its data folder beside the exe, held with no sharing and
+    /// deleted when it is let go (`lock_plain`), as the family's guard holds its locks. It keeps
+    /// the folder's inherited ACL and never gets a descriptor of its own, so it works on FAT32
+    /// and exFAT, where a file has none, and for any Windows account on the PCs the stick
+    /// visits. The price: a sandbox of this user can hold it too, so a start can be refused
+    /// (and says by whom); nothing is ever written through it.
+    Plain,
+}
+
+/// A portable copy's lock file `path` (its folder made when missing): opened with no sharing,
+/// deleted on close, the link itself when one sits at the name (only the link would go, never
+/// what it leads to). A file someone else still has open while it is being deleted answers
+/// access denied for a moment: tried again for half a second before that counts.
+fn lock_plain(path: &Path) -> std::io::Result<Lock> {
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT};
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let name = crate::host::wide_path(path);
+    let t0 = std::time::Instant::now();
+    loop {
+        // SAFETY: a NUL-terminated path; no security attributes (the folder's inherited ACL);
+        // the handle is closed once, by `Lock`.
+        let h = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, std::ptr::null(), OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, std::ptr::null_mut()) };
+        if h != INVALID_HANDLE_VALUE {
+            return Ok(Lock(h));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) || t0.elapsed() >= std::time::Duration::from_millis(500) {
+            return Err(e);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The lock file `path`, held as `how` says.
+fn lock_as(path: &Path, how: Locks) -> std::io::Result<Lock> {
+    match how {
+        Locks::Profile => lock_file(path, User::current().as_ref()),
+        Locks::Plain => lock_plain(path),
+    }
+}
+
 /// A job's run lock, held while its run or a restore writes into its backup, and
 /// the app lock, held for the app's life (one scheduler per profile, whatever the event
-/// says): each a `Lock` in this user's `%LOCALAPPDATA%` (or a dev home's).
+/// says): each a `Lock` in this copy's local folder (`%LOCALAPPDATA%`, a dev home's, or
+/// VibeBackup-data beside a portable exe).
 pub type RunLock = Lock;
 
 /// Take the run lock in a job's data folder `dir` (made when missing). Err: a run or a restore
 /// of the job holds it (`busy`), or it cannot be made.
-pub fn lock_run(dir: &Path) -> std::io::Result<RunLock> {
-    lock_file(&dir.join("run.lock"), User::current().as_ref())
+pub fn lock_run(dir: &Path, how: Locks) -> std::io::Result<RunLock> {
+    lock_as(&dir.join("run.lock"), how)
 }
 
 /// Take the app lock in the app's data folder `local` (`app.lock`; made when missing), for as
 /// long as the app runs. Err: another VibeBackup of this user has it (`busy`), or it
 /// cannot be made.
-pub fn lock_app(local: &Path) -> std::io::Result<RunLock> {
-    lock_file(&local.join("app.lock"), User::current().as_ref())
+pub fn lock_app(local: &Path, how: Locks) -> std::io::Result<RunLock> {
+    lock_as(&local.join("app.lock"), how)
 }
 
 /// How a start goes (`begin`).
 pub enum Begin {
     /// This process is the one: keep both for as long as it runs (the lock goes first at exit).
-    Run(Instance, RunLock),
+    /// No lock: a portable copy that cannot write its folder takes none (it writes nothing).
+    Run(Instance, Option<RunLock>),
     /// Another VibeBackup runs: this start leaves.
     Running(Reach),
     /// The app lock cannot be taken and no VibeBackup has it: this start leaves and says why, at
@@ -516,11 +567,16 @@ pub enum Refusal {
 /// VibeBackup, it only asks that one to open its window (`signal`; not at a login start) and
 /// leaves. A holder that is not VibeBackup is waited for, up to `wait` (a scanner or a sync tool
 /// often has a file open briefly); then the start is refused, and the caller says so. Any other
-/// error refuses it at once.
-pub fn begin(base: &str, local: &Path, signal: bool, wait: std::time::Duration) -> Begin {
+/// error refuses it at once. `how` None: no app lock (a copy that writes nothing), the events
+/// alone keep one per session.
+pub fn begin(base: &str, local: &Path, how: Option<Locks>, signal: bool, wait: std::time::Duration) -> Begin {
     let t0 = std::time::Instant::now();
     loop {
-        let e = match lock_app(local) {
+        let taken = match how {
+            Some(how) => lock_app(local, how).map(Some),
+            None => Ok(None),
+        };
+        let e = match taken {
             Ok(lock) => {
                 return match claim(base, signal) {
                     Start::First(inst) => Begin::Run(inst, lock),

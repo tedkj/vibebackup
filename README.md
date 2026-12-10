@@ -43,6 +43,19 @@ own account cannot write.
 - A small `.vibebackup` folder in each destination: the job's marker and the old versions.
 - "Start with Windows" (on once your first job is saved, and you can turn it off) adds one entry
   under your own `HKEY_CURRENT_USER\...\Run`, so VibeBackup starts in the tray at login.
+- Run from a USB stick (or with a file named `portable` next to the exe) it keeps its settings,
+  jobs and history in `VibeBackup-data` beside the exe instead, and writes nothing to the PC's
+  profile or registry besides the backups you make. Windows itself still records that a program
+  ran (Prefetch, recent-programs lists) and the folders you pick. A portable copy never starts with
+  Windows: its jobs run on their schedule while it is open. Its locks are plain files in
+  `VibeBackup-data\local` that go when it closes, so it works on FAT32 and exFAT sticks and for any
+  Windows account. A folder on the stick's own drive is saved without its letter, so a job still
+  works when the stick gets another letter; folders on other drives are saved as typed. A job saved
+  on another PC does not run on its schedule until you press its Run once on this PC, since a
+  folder such as `C:\Users\...` is another folder here (and a mirror would carry its removals into
+  the backup); after that it is this PC's. A portable copy runs beside an installed one, each over
+  its own jobs. On a stick that can't be written, the saved settings and jobs are read, changes
+  last until VibeBackup closes, and no backup runs.
 
 A backup run only reads the source folders: it never writes to them.
 
@@ -301,7 +314,13 @@ itself, the licence files, the Start menu shortcut, the install folder (by defau
 entry and the uninstall entry under `HKEY_CURRENT_USER`. Your jobs and their backups stay where
 they are: the settings in `%APPDATA%\com.tedkj.vibebackup`, the history and the command line's
 plans and runs in `%LOCALAPPDATA%\com.tedkj.vibebackup`, and the `.vibebackup` folder with the old
-versions in each backup. Delete those yourself to remove everything.
+versions in each backup. A `VibeBackup-data` folder beside the exe stays too, and the uninstaller
+says where it is. Delete those yourself to remove everything.
+
+There is a portable copy too, `VibeBackup_<version>_x64-portable.zip`, on the same release page:
+the same two signed exes with a file named `portable` beside them, and no installer. Unzip it
+anywhere and start `VibeBackup.exe`; it keeps what it saves in `VibeBackup-data` next to the exe.
+Its SHA-256 is in `SHA256SUMS.txt` as well.
 
 ## Building from source
 
@@ -325,7 +344,7 @@ the UI toolkit (Slint) pulls in. Those have no fixed version upstream yet.
 ### Building the installer
 
 `installer\build.ps1` builds the app and its installer,
-`target\release\bundle\VibeBackup_<version>_x64-setup.exe`. It needs the official NSIS 3.13:
+`target\release\bundle\VibeBackup_<version>_x64-setup.exe`, and the portable zip beside it. It needs the official NSIS 3.13:
 download `nsis-3.13.zip` from SourceForge (SHA-256
 `ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8`) and unpack it to
 `_tools\nsis-3.13` in the folder that holds this repository (`..\_tools\nsis-3.13`). The script

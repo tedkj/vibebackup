@@ -46,7 +46,7 @@ pub struct Record {
     pub failed: u64,
     pub skipped: u64,
     /// Of the files copied, those Windows keeps encrypted (EFS) that are encrypted in the
-    /// backup too, so only this Windows account can open them there (X15WFS-6).
+    /// backup too, so only this Windows account can open them there.
     pub encrypted: u64,
     pub bytes: u64,
     /// A held run: what it would have removed and replaced.

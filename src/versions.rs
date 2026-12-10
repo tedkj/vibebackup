@@ -17,7 +17,7 @@ pub fn run_dir(dest: &Path, run_id: &str) -> PathBuf {
 }
 
 /// The store folder (`.vibebackup`, or `versions` in it) that is a link or a junction, if one
-/// is (IN-VibeBackup-1). The store is the app's own: one planted as a link (with a marker that
+/// is. The store is the app's own: one planted as a link (with a marker that
 /// carries the job's id) would have prune delete run-named folders wherever it points, and runs
 /// and restores set files aside there. Such a store is refused: nothing goes through it.
 pub fn linked_store(dest: &Path) -> Option<PathBuf> {
@@ -56,7 +56,7 @@ pub fn keep_others(dest: &Path, owner: &str) -> std::io::Result<()> {
     }
     let base = dest.join(STORE_DIR);
     // The owner is text from the destination (another job's marker): only its letters, digits,
-    // `-` and `_` name the folder, so it is always one name in the store (IN-VibeBackup-4).
+    // `-` and `_` name the folder, so it is always one name in the store.
     let owner: String = owner.chars().take(64).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let owner = if owner.is_empty() { "unknown" } else { owner.as_str() };
     let mut n = 1;
@@ -162,7 +162,7 @@ pub fn look(dest: &Path, query: &str, limit: usize) -> Found {
     let mut runs: Vec<String> = Vec::new();
     for e in rd {
         match e {
-            // Only real folders, as `prune` (RIN2-3): a link named like a run is not one of ours,
+            // Only real folders, as `prune`: a link named like a run is not one of ours,
             // and whatever it points at is not this backup's old versions.
             Ok(e) if e.file_type().is_ok_and(|t| t.is_dir()) => runs.push(e.file_name().to_string_lossy().to_string()),
             Ok(_) => {}
@@ -226,7 +226,7 @@ pub fn look(dest: &Path, query: &str, limit: usize) -> Found {
 /// at any step leaves the backup's live copy where it was. The version stays in the store.
 /// `token`: the job's (`plan::temp_token`), so a restore cut short leaves a temp its next run
 /// recognises; a leftover of the job's own at that name is ours (a crashed run or restore) and
-/// goes to old versions first (R2-BACKUP-1: the copy makes the temp new and would fail on it).
+/// goes to old versions first (the copy makes the temp new and would fail on it).
 pub fn restore(dest: &Path, version: &Path, rel: &str, run_id: &str, token: &str) -> std::io::Result<()> {
     if let Some(link) = linked_store(dest) {
         return Err(std::io::Error::other(linked_error(&link)));
@@ -254,8 +254,8 @@ pub fn restore(dest: &Path, version: &Path, rel: &str, run_id: &str, token: &str
 }
 
 /// `version` lies in `dest`'s store, below a run folder, and every step from the store down to
-/// it (the run folder, each folder, the file) is a real one, never a link or a junction
-/// (RIN2-3): a restore copies only this backup's own old versions into it, never a file from
+/// it (the run folder, each folder, the file) is a real one, never a link or a junction:
+/// a restore copies only this backup's own old versions into it, never a file from
 /// wherever a planted link points.
 fn in_store(dest: &Path, version: &Path) -> bool {
     let base = long(&store(dest));
@@ -275,8 +275,8 @@ fn in_store(dest: &Path, version: &Path) -> bool {
 
 /// Put the finished copy `tmp` in place at `rel`: whatever is there now is set aside into the
 /// run's old versions first. If the rename then fails, what was set aside is put back, so the
-/// backup never ends up without a live copy of a file whose old one was moved away
-/// (R2-BACKUP-1). Ok(true): something was set aside. The error says which step failed (for the
+/// backup never ends up without a live copy of a file whose old one was moved away.
+/// Ok(true): something was set aside. The error says which step failed (for the
 /// run's file list); `tmp` is left to the caller on failure.
 pub fn into_place(dest: &Path, run_id: &str, rel: &str, tmp: &Path) -> Result<bool, (std::io::Error, &'static str)> {
     let fin = long(&dest.join(rel));
@@ -304,7 +304,7 @@ fn own_token() -> String {
     crate::plan::temp_token(&format!("{}-{:?}", std::process::id(), std::time::SystemTime::now()))
 }
 
-/// A Save as into the job's source (FS2). The file there now may hold changes made since the
+/// A Save as into the job's source. The file there now may hold changes made since the
 /// last run, which no backup has: the version is copied to a temp name of ours beside it first;
 /// only then is the file there renamed beside it (`name (before restore).ext`, the first free
 /// one, never replacing anything) and the copy renamed into its place without replacing anything

@@ -326,14 +326,14 @@ impl App {
     /// Put it back into the backup (the file there now becomes an old version too).
     pub(crate) fn restore(&self, i: i32) {
         let Some((j, rel, v)) = self.version(i) else { return };
-        // A run and a restore of one file would share its temp name (R3-BK-3).
+        // A run and a restore of one file would share its temp name.
         if self.is_running(&j.id) {
             self.toast(format!("{} is backing up right now. Wait until the run ends, then restore.", j.name), ToastKind::Info);
             return;
         }
         let (zone, now, data) = (self.env.zone.clone(), self.now(), self.data_dir(&j.id));
         // The job's run lock, held until the restore is done: no run of the job in another
-        // process, and no other restore of it, writes into the backup meanwhile (RI2-1).
+        // process, and no other restore of it, writes into the backup meanwhile.
         let lock = match crate::instance::lock_run(&data) {
             Ok(l) => l,
             Err(e) if crate::instance::busy(&e) => {
@@ -410,7 +410,7 @@ impl App {
         if self.ask_wait.get() != seq {
             return;
         }
-        // FS2: no promise about the backup here. The file there now may hold changes made since
+        // No promise about the backup here. The file there now may hold changes made since
         // the last run, which no backup has: it is kept beside the restored one, never replaced.
         let body = format!(
             "This puts the version of {when} at {}{}",
@@ -420,7 +420,7 @@ impl App {
         self.ask(Confirm::SaveToSource { version, target, when }, "Restore into the source folder?", body, "Restore", false);
     }
 
-    /// The yes to a Save as into the source (FS2): once the version is copied beside it, the file
+    /// The yes to a Save as into the source: once the version is copied beside it, the file
     /// there now is renamed beside it (`versions::save_into_source`), so its unsaved-to-backup
     /// changes are never lost.
     pub(crate) fn write_into_source(&self, version: PathBuf, target: PathBuf, when: String) {

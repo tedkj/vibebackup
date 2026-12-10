@@ -81,7 +81,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-/// Calls the handler of the tray window `key` with the map let go (VibeTrace's fix, FA2): the
+/// Calls the handler of the tray window `key` with the map let go (VibeTrace's fix): the
 /// handler may drop this very tray, whose Drop takes the map again, or run the menu's nested
 /// message loop, in which a WM_CLOSE comes back here. Called inside a borrow, either would
 /// panic in an `extern "system"` callback and abort the app with no message.

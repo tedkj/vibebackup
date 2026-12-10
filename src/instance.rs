@@ -11,14 +11,14 @@
 //! (`trusted`). Anyone else's is left alone: this start runs on its own, as when no event can be
 //! made at all, rather than not at all.
 //!
-//! The events are made with a descriptor of their own (round 2, RI-1): only this user may open
+//! The events are made with a descriptor of their own: only this user may open
 //! them, and nothing below this process's integrity level may wait on, read or set them, so a
 //! sandbox of this user can neither keep one alive after the app has gone (every later start
 //! would take it for a running VibeBackup) nor signal it. A start that runs on its own would be
-//! a second scheduler over the same jobs: the app lock (`lock_app`, RI2-2) keeps it from
-//! starting while another VibeBackup of this user runs, and a job's run lock (`lock_run`, RI-2,
-//! RI2-1) keeps a run and a restore of one job apart. A start takes the app lock first and only
-//! then the events (`begin`, RI3-6), so a start turned away by the lock never owns them.
+//! a second scheduler over the same jobs: the app lock (`lock_app`) keeps it from
+//! starting while another VibeBackup of this user runs, and a job's run lock (`lock_run`)
+//! keeps a run and a restore of one job apart. A start takes the app lock first and only
+//! then the events (`begin`), so a start turned away by the lock never owns them.
 
 use std::path::Path;
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
@@ -126,7 +126,7 @@ impl User {
 
     /// The level of the events this process makes and listens on: its own, never below medium.
     /// An elevated start so never trusts, nor can be signalled through, an event a normal
-    /// process of this user made (RI-4).
+    /// process of this user made.
     fn bar(&self) -> u32 {
         self.level.max(MEDIUM)
     }
@@ -134,7 +134,7 @@ impl User {
     /// A descriptor for this user's own objects, labelled `level`: only this user may open them
     /// (the DACL), and no process below `level` may read, wait on or change them (no-read-up,
     /// no-execute-up, no-write-up), so a sandbox of this user can neither hold one open nor set
-    /// it (RI-1).
+    /// it.
     fn own(&self, level: u32) -> Option<Sd> {
         Sd::new(&format!("D:P(A;;GA;;;{})S:(ML;;NWNRNX;;;S-1-16-{level})", self.text))
     }
@@ -424,9 +424,9 @@ pub fn busy(e: &std::io::Error) -> bool {
 }
 
 /// Open the lock file `path` (its folder made when missing) with no sharing, as `me`'s own. The
-/// label is medium whatever `me`'s own level (RI-4, RI2-4): an elevated instance's lock is a
+/// label is medium whatever `me`'s own level: an elevated instance's lock is a
 /// normal one's to take once it is free, and is only ever busy to it, never denied. The
-/// descriptor is put on the file at every take (RI3-2), so a file that was there with another
+/// descriptor is put on the file at every take, so a file that was there with another
 /// one (the folder's inherited descriptor lets a sandbox of this user read it, and so hold it)
 /// is this user's own again before it counts as the lock. Without `me` (the token cannot be
 /// read) nothing is taken or made: fail closed, never a lock file a sandbox can hold.
@@ -456,8 +456,8 @@ fn lock_file(path: &Path, me: Option<&User>) -> std::io::Result<Lock> {
 
 // ---- End of the shared part. ----
 
-/// A job's run lock, held while its run or a restore writes into its backup (RI-2, RI2-1), and
-/// the app lock, held for the app's life (RI2-2: one scheduler per profile, whatever the event
+/// A job's run lock, held while its run or a restore writes into its backup, and
+/// the app lock, held for the app's life (one scheduler per profile, whatever the event
 /// says): each a `Lock` in this user's `%LOCALAPPDATA%` (or a dev home's).
 pub type RunLock = Lock;
 
@@ -468,7 +468,7 @@ pub fn lock_run(dir: &Path) -> std::io::Result<RunLock> {
 }
 
 /// Take the app lock in the app's data folder `local` (`app.lock`; made when missing), for as
-/// long as the app runs (RI2-2). Err: another VibeBackup of this user has it (`busy`), or it
+/// long as the app runs. Err: another VibeBackup of this user has it (`busy`), or it
 /// cannot be made.
 pub fn lock_app(local: &Path) -> std::io::Result<RunLock> {
     lock_file(&local.join("app.lock"), User::current().as_ref())
@@ -481,7 +481,7 @@ pub enum Begin {
     /// Another VibeBackup runs: this start leaves.
     Running(Reach),
     /// The app lock cannot be taken and no VibeBackup has it: this start leaves and says why, at
-    /// login too (RI3-1).
+    /// login too.
     Refused(Refusal),
 }
 
@@ -495,7 +495,7 @@ pub enum Reach {
     /// Not asked: it runs elevated and this start does not, so its events are out of reach.
     Elevated,
     /// Not asked: this start is elevated and it is not (an elevated start trusts no normal
-    /// process's event, RI-4).
+    /// process's event).
     Normal,
     /// Not asked: it runs on its own (its event's name was taken), so nothing reaches it.
     Alone,
@@ -511,7 +511,7 @@ pub enum Refusal {
     Failed(std::io::Error),
 }
 
-/// Start (RI2-2, RI3-1, RI3-6): take the app lock in `local` first, then claim the session. A
+/// Start: take the app lock in `local` first, then claim the session. A
 /// start that cannot take the lock never makes the instance events: when the lock's holder is a
 /// VibeBackup, it only asks that one to open its window (`signal`; not at a login start) and
 /// leaves. A holder that is not VibeBackup is waited for, up to `wait` (a scanner or a sync tool
@@ -588,7 +588,7 @@ enum Held {
 
 /// The holders of a busy lock file (`holders`), judged: this app only when one of them has an exe
 /// of this app's (`is_app`, `exe` its file name). Holders that cannot be listed, and one whose exe
-/// cannot be read, are never taken for it (RI3-1, RI4-3): what cannot be named is said, never
+/// cannot be read, are never taken for it: what cannot be named is said, never
 /// passed over in silence.
 fn judge(found: Option<Vec<Holder>>, exe: &str) -> Held {
     let Some(found) = found else { return Held::Others(Vec::new()) };

@@ -163,7 +163,7 @@ pub fn final_path(exe: &Path) -> PathBuf {
 
 /// Explorer's argument for a path, built from its exact UTF-16 units, without `\\?\`, in
 /// quotes, after `/select,` when selecting. What Explorer cannot take is refused up front
-/// (sweep 2, C35, as VibeVerify): a name ending in a dot or a space (it would show another
+/// (as VibeVerify): a name ending in a dot or a space (it would show another
 /// file, or none), and a path of 260 units or more unless its 8.3 form is shorter.
 pub fn explorer_arg(path: &Path, select: bool) -> Result<std::ffi::OsString, String> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -306,7 +306,7 @@ pub struct Px {
     pub bottom: i32,
 }
 
-/// Where a window's visible frame goes so it fits the monitor's work area (X15A11Y-3): a side
+/// Where a window's visible frame goes so it fits the monitor's work area: a side
 /// longer than the area's shrinks to it, then the frame moves inside the area (left and top edges
 /// first). None when it already fits. The window's minimum size still wins: Windows keeps it
 /// (WM_GETMINMAXINFO), so a window whose minimum is bigger than the area ends up at its minimum.
@@ -319,7 +319,7 @@ pub fn fit_frame(frame: Px, work: Px) -> Option<Px> {
     (fitted != frame).then_some(fitted)
 }
 
-/// What the fit does with a window in this state (X15RFTP-4).
+/// What the fit does with a window in this state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FitWhat {
     /// Not on screen yet, or minimized (a shortcut set to "Run: Minimized"): nothing to fit now,
@@ -351,7 +351,7 @@ pub fn fit_restore(normal: Px, work: Px, origin: (i32, i32)) -> Option<Px> {
     fit_frame(shift(normal, origin.0, origin.1), work).map(|f| shift(f, -origin.0, -origin.1))
 }
 
-/// Fit a window that has just opened into its monitor's work area (X15A11Y-3; `fit_frame`):
+/// Fit a window that has just opened into its monitor's work area (`fit_frame`):
 /// the window opens at its preferred size, sized for a big screen at 100 %, which on a 1080p
 /// laptop at 150 % runs past the taskbar and puts the toasts and the status line out of sight.
 /// All in physical pixels (the process is per-monitor DPI aware, so no scaling): the work area of

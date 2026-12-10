@@ -99,7 +99,7 @@ impl App {
             // way; on a NAS that is off a new one would take the SMB timeout again.
             let same = st.probe_key == probe_key(j);
             let (probe_key, probe, probe_wait) = if same { (st.probe_key.clone(), st.probe.clone(), st.probe_wait) } else { (String::new(), None, 0) };
-            // A dry run of the form this one replaces stops (review X15CON-11).
+            // A dry run of the form this one replaces stops.
             if let Some(c) = st.dry_ctl.take() {
                 c.cancel();
             }
@@ -290,7 +290,7 @@ impl App {
 
     /// The form back to empty (the window closed, Settings left, the detail closed): a dry run
     /// still counting is cancelled, and its number goes on from where it was, so an old count can
-    /// never match the next form's and stand as its preview (review X15CON-11).
+    /// never match the next form's and stand as its preview.
     pub(crate) fn reset_form(&self) {
         self.stop_dry();
         let dry_seq = self.form.borrow().dry_seq;

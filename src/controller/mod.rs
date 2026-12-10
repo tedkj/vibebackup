@@ -88,11 +88,11 @@ pub(crate) enum Msg {
 }
 
 /// A user's change to a job's state (pause, resume, "Run anyway", a new schedule), kept while
-/// the job is blind and put onto its state.json as read once it can be read (R2-BACKUP-2).
+/// the job is blind and put onto its state.json as read once it can be read.
 type StateChange = Rc<dyn Fn(&mut JobState)>;
 
 /// Quick looks again (100 ms apart, on a worker's wake-up) at a job list or job files that could
-/// not be read at start, before the 30 s beat takes over (R2-BACKUP-5: no sleep on the UI
+/// not be read at start, before the 30 s beat takes over (no sleep on the UI
 /// thread).
 const REREADS: u32 = 10;
 
@@ -137,7 +137,7 @@ pub struct App {
     /// Blind jobs whose skipped run was told in a balloon (once per blind spell).
     blind_told: RefCell<std::collections::HashSet<String>>,
     /// `reread_soon`'s quick looks are still on their way: the job list's trouble is told by
-    /// the last of them, not by a beat before it (R3-BK-2).
+    /// the last of them, not by a beat before it.
     quick_looks: Cell<bool>,
     pub(crate) recent: RefCell<HashMap<String, Vec<Record>>>,
     active: RefCell<HashMap<String, Active>>,
@@ -341,7 +341,7 @@ impl App {
     /// read now leaves the job "blind" (its state unknown: it does not run, nothing is written
     /// over the file, and both are read again at every beat); a damaged state.json is kept
     /// aside and said. The user's changes made while blind go onto the state as read, and are
-    /// saved (R2-BACKUP-2).
+    /// saved.
     fn load_job_files(&self, j: &Job) {
         let dir = self.data_dir(&j.id);
         let (state, history) = (job::read_state(&dir), crate::history::try_load(&dir));
@@ -401,7 +401,7 @@ impl App {
 
     /// A user's change (or a run's result) to a job's state: in memory and saved. A state file
     /// that could not be read is never written over: the change is kept and put onto the file
-    /// as read once it can be read (R2-BACKUP-2), so it must be a setter, never a toggle.
+    /// as read once it can be read, so it must be a setter, never a toggle.
     pub(crate) fn set_state(&self, id: &str, f: impl Fn(&mut JobState) + 'static) {
         let blind = self.blind.borrow().contains_key(id);
         {
@@ -427,7 +427,7 @@ impl App {
         }
     }
 
-    /// A blind job's run came due and was skipped: one balloon per blind spell (R2-BACKUP-3; the
+    /// A blind job's run came due and was skipped: one balloon per blind spell (the
     /// tray may be all the user sees).
     fn tell_blind(&self, j: &Job, why: &str) {
         if self.blind_told.borrow_mut().insert(j.id.clone()) {
@@ -515,7 +515,7 @@ impl App {
             return;
         }
         // Held while the run writes: a restore of this job (here or in another process) and
-        // another process's run of it never write at the same time (RI-2, RI2-1). Not taken: not
+        // another process's run of it never write at the same time. Not taken: not
         // started; a due run is tried again at the next beat.
         let lock = match crate::instance::lock_run(&self.data_dir(id)) {
             Ok(l) => l,

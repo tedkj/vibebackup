@@ -132,17 +132,17 @@ pub struct Options<'a> {
     pub hour_tolerance: bool,
     /// The job's temp token (`temp_token`): only leftovers with it are this job's.
     pub token: &'a str,
-    /// This is the run that adopts the destination (R3-BK-1: the marker written by this job in
+    /// This is the run that adopts the destination (the marker written by this job in
     /// this run, or an older build's marker proving it this job's): in Mirror mode an old
-    /// build's untokenized `<name>.vbtmp` beside a file `<name>` is its leftover (R2-BACKUP-4).
+    /// build's untokenized `<name>.vbtmp` beside a file `<name>` is its leftover.
     /// Copy mode never takes one for a leftover.
     pub legacy_temps: bool,
     /// "Use this folder anyway" is taking the destination over: list in `Plan::theirs` what in
-    /// it is not the source's (FS3, APA3).
+    /// it is not the source's.
     pub list_theirs: bool,
 }
 
-/// An old build's leftover (before the job token, sweep 2 C41): `<name>.vbtmp` with no token,
+/// An old build's leftover (before the job token): `<name>.vbtmp` with no token,
 /// where `<name>` is a file in the same folder (either side). `files_here`: the folder's file
 /// names, folded.
 fn is_legacy_temp(name: &str, files_here: &std::collections::HashSet<String>) -> bool {

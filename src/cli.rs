@@ -16,7 +16,7 @@
 //! through the companion's own link-refusing `Tree`; `Control::check_step`: right before each step,
 //! both folders are proved to be the held ones and the step must be one of the saved plan's, on
 //! the very entries the plan saw, else that step is left as `changed`). A destination counts with
-//! this job's marker (F20); the person's saved job decides the rest as in the tray (the owner's
+//! this job's marker; the person's saved job decides the rest as in the tray (the owner's
 //! direction, 2026-11-25): the tray's first run into a new, empty, older-marked or "Use this folder
 //! anyway" folder is claimed by handle (`prepare_destination`), a paused job runs once by a plan
 //! (the play button), the job's own safety limit holds as the engine judges it (Run anyway is
@@ -36,14 +36,14 @@
 //!   (`Tree`: each folder reopened from the saved folder for its one listing, never through a
 //!   link, no handle held between listings; the engine's own planner `plan::plan` on top, then
 //!   `run::spare` and the safety limit `plan::check`), only on a destination that carries this
-//!   job's marker (F20), with a deadline (`--max`), an entry cap and a depth cap.
+//!   job's marker, with a deadline (`--max`), an entry cap and a depth cap.
 //! - `history <job>`: the job's runs and one run's file list (`runs\<id>.tsv`), as the window's
 //!   History tab, streamed and capped; and the companion's own records (its runs' plan marks and
 //!   its restores), a dead command's pending record settled by what is on the disk now.
 //! - `versions <job>`: the old versions in the job's destination, as the window's search
 //!   (`versions::look`), walked without following a link, with a deadline and an entry cap.
 //!
-//! Every path comes from a job the person saved (no folder arguments, F13): the job is picked by
+//! Every path comes from a job the person saved (no folder arguments): the job is picked by
 //! its name or id from the window's own list. Each saved path goes through the family's path rule
 //! (`cli_guard::check_path`) with the saved jobs' servers as the known ones, and a share on this PC
 //! itself (`\\127.0.0.1\...`, `\\localhost\...`, this PC's own name) is never opened; a path the
@@ -111,7 +111,7 @@ pub const ENTRY_CAP: u64 = 2_000_000;
 const ENTRY_CAP_MAX: u64 = 50_000_000;
 /// Folder levels walked below a saved folder: deeper ones are not compared (`partial`).
 const DEPTH_CAP: usize = 256;
-/// `--max`'s default (F25: every job has an end): under the two minutes a caller often waits.
+/// `--max`'s default (every job has an end): under the two minutes a caller often waits.
 const MAX_DEFAULT: Duration = Duration::from_secs(110);
 /// `history` and `jobs` read only the app's own files, but on a slow disk too they end.
 const READ_DEADLINE: Duration = Duration::from_secs(110);
@@ -546,7 +546,7 @@ impl Places for Services {
 }
 
 /// The places the saved jobs name (every job's source and destination): read from jobs.json,
-/// never from an argument, so a server the person saved a job on is taken (F13), for those paths
+/// never from an argument, so a server the person saved a job on is taken, for those paths
 /// only.
 struct Saved<'a> {
     servers: Vec<String>,
@@ -695,7 +695,7 @@ pub fn prepare(p: &core::Parsed) -> Result<Line, Usage> {
             if !is_plan_id(plan) {
                 return Err(bad("run takes the id a ready plan printed (plan_id, like 001795410101797-63196), not a job, a path or anything else.", plan));
             }
-            // A background run has a day unless told less (F25: every job has an end).
+            // A background run has a day unless told less (every job has an end).
             let max = p.duration("--max").unwrap_or(if p.started_by().is_some() { Duration::from_millis(core::DAY_MS) } else { MAX_DEFAULT });
             let line = RunLine { plan: plan.to_string(), max, limit: p.number("--limit").unwrap_or(200) as usize };
             match p.started_by() {
@@ -1908,7 +1908,7 @@ fn check_ends(job: &Job, jobs: &[Job], s: &Services) -> Result<Ends, Failure> {
     Ok(Ends { places_ok: (src, dst) })
 }
 
-/// The destination opened and proven this job's by its marker (F20): never read as the job's
+/// The destination opened and proven this job's by its marker: never read as the job's
 /// otherwise.
 fn open_destination(job: &Job, dst: &Checked) -> Result<(H, Marker), Failure> {
     let dh = open_folder(dst).map_err(|r| reach_refused("destination", r, &job.dest))?;
@@ -1926,7 +1926,7 @@ fn open_destination(job: &Job, dst: &Checked) -> Result<(H, Marker), Failure> {
     }
 }
 
-/// How the backup folder stands for a run (F20, as the tray's run judges it, `run::run`'s
+/// How the backup folder stands for a run (as the tray's run judges it, `run::run`'s
 /// `dest_state` arms): this job's own (adopted marker), or one the tray's first run claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum First {
@@ -2016,7 +2016,7 @@ fn adopt_stands(job: &Job, s: &Services) -> bool {
     if r.done || r.owner_pid.is_some_and(|pid| (s.alive)(pid, r.owner_started)) {
         return false;
     }
-    // A take-over killed before it completed (F22): its marker step never began, so the yes was
+    // A take-over killed before it completed: its marker step never began, so the yes was
     // never used (kept.txt already guards what was in the folder); else it was used only when the
     // folder it claimed now carries this job's marker, and a folder that cannot be told so (another
     // folder in its place, not there) keeps it used (fails closed).
@@ -2041,7 +2041,7 @@ fn update_spent(job: &Job, s: &Services, f: impl FnOnce(&mut SpentYes)) -> Resul
     plans.write(&spent_name(&job.id), &serde_json::to_vec_pretty(&r).unwrap_or_default(), true)
 }
 
-/// The yes recorded as used up, before the take-over touches the folder (F17), with this process
+/// The yes recorded as used up, before the take-over touches the folder, with this process
 /// as its owner until the claim is done.
 fn spend_yes(job: &Job, folder: Option<FileId>, s: &Services) -> Result<(), Failure> {
     let unmarked = |d: String| Failure::new("io", "The take-over could not be recorded first, so nothing was backed up.").with_state("unmarked").with_detail(d);
@@ -2076,7 +2076,7 @@ struct DestLook {
     first: First,
 }
 
-/// The backup folder looked at for a plan (F20): this job's, a folder the tray's first run claims
+/// The backup folder looked at for a plan: this job's, a folder the tray's first run claims
 /// (not there, empty, an older build's marker of this job, or Use this folder anyway saved in the
 /// job), or refused as the reader refused it: another job's or an unmarked folder with files
 /// without that yes, a linked store, a drive or share not there.
@@ -2540,8 +2540,8 @@ impl Built {
 }
 
 /// The job's dry run (`plan` and `run`): the job picked from the window's own list (by id or name),
-/// both saved folders through the path rule, the destination proven this job's by its marker
-/// (F20), the two folders compared where they really are (overlap), both trees listed by `Tree`
+/// both saved folders through the path rule, the destination proven this job's by its marker,
+/// the two folders compared where they really are (overlap), both trees listed by `Tree`
 /// (no link followed, no handle held between listings) within `max` and the entry cap, the
 /// engine's own planner on top (`plan::plan`), kept.txt read through the destination's handle and
 /// spared as the run spares it (`run::spare`). A refusal is the error; a walk cut short is not.
@@ -2613,8 +2613,8 @@ fn build(text: &str, max: Duration, entries: u64, s: &Services, as_first: Option
     let ex = Exclusions::new(&job.exclusions);
     let token = crate::plan::temp_token(&job.id);
     // As the tray's run takes it: the run that claims the destination, or adopts an older build's
-    // marker, treats that build's untokenized temps as leftovers (R3-BK-1); one that takes a
-    // folder over lists what is in it (FS3); a folder not made yet is not listed.
+    // marker, treats that build's untokenized temps as leftovers; one that takes a
+    // folder over lists what is in it; a folder not made yet is not listed.
     let adopting = matches!(first, First::TakeOver { .. });
     let dst_exists = !(first == First::Missing && dst_id.is_none());
     let opt = crate::plan::Options { mode: job.mode, exclusions: &ex, hour_tolerance: job.hour_tolerance, token: &token, legacy_temps: first != First::No, list_theirs: adopting };
@@ -2646,7 +2646,7 @@ fn build(text: &str, max: Duration, entries: u64, s: &Services, as_first: Option
     }
     let mut seen = std::collections::HashSet::new();
     let mut kept: Vec<String> = kept.into_iter().filter(|l| !matches!(ent_at(&dst_c, dst_id, l), Ok(None))).filter(|l| seen.insert(fold(l))).collect();
-    // A folder taken over (FS3): what is in it now goes on the record too, as the tray's
+    // A folder taken over: what is in it now goes on the record too, as the tray's
     // adopting run records it (`run::was_there`), before anything is spared.
     if adopting {
         kept.extend(crate::run::was_there(&p).into_iter().filter(|l| seen.insert(fold(l))));
@@ -2823,7 +2823,7 @@ fn plan_cmd(text: &str, max: Duration, entries: u64, run_anyway: bool, s: &Servi
     result.set("skipped_total", skipped_total);
     result.set("more", more);
     result.set("elapsed_ms", t0.elapsed().as_millis() as u64);
-    // A ready plan that could not be saved has no id: said as an error beside the result (L1 of
+    // A ready plan that could not be saved has no id: said as an error beside the result (a rule of
     // the earlier writer rounds: never `ready` without an id).
     if let Some(f) = not_saved {
         return Outcome { result: Some(result), error: Some(f) };
@@ -2858,7 +2858,7 @@ struct PlanFile {
     made_ms: i64,
     job: Job,
     /// Each folder's identity as the plan saw it (volume serial and file id, hex), and the
-    /// destination's volume serial (F20).
+    /// destination's volume serial.
     source: Option<String>,
     dest: Option<String>,
     dest_serial: Option<u32>,
@@ -3331,7 +3331,7 @@ fn history_cmd(text: &str, run: Option<&str>, s: &Services, call: &Call) -> Outc
         Err(f) => return Outcome::fail(f),
     };
     let dir = s.data_dir(&job.id);
-    // A dead command's pending record is settled first (F22), by what is on the disk now.
+    // A dead command's pending record is settled first, by what is on the disk now.
     let settled = settle_orphans(s, None) + settle_restores(s);
     let h = read_history(&job, s);
     let unfinished = unfinished_lists(&dir, &h, s);
@@ -4756,7 +4756,7 @@ fn lent<T>(f: &std::fs::File, g: impl FnOnce(&H) -> T) -> T {
 
 /// Both folders of the job held for its run (`Holds`), the store, the marker and one source entry
 /// opened as themselves relative to the held folders (never by path), the marker read through its
-/// held handle: this job's and adopted (F20), else nothing is done.
+/// held handle: this job's and adopted, else nothing is done.
 fn hold_sides(job: &Job, src_c: &Checked, dst_c: &Checked) -> Result<Holds, Failure> {
     use std::os::windows::io::AsRawHandle;
     let (src_root, src_ident) = hold_end("source", src_c, &job.source)?;
@@ -4877,7 +4877,7 @@ fn write_over(folder: HANDLE, name: &str, body: &[u8]) -> std::io::Result<()> {
 /// older build's marked adopted, its job and time kept, its source down to the folder's name).
 /// A failure is `not_made` and nothing further is done; what was done stays, as the tray's own first
 /// run leaves it, and the next plan finds the folder as it is. Each step (`claim_step_values`) is
-/// handed to `before` BEFORE it is taken (the run's record writes it to the disk first, F17); a step
+/// handed to `before` BEFORE it is taken (the run's record writes it to the disk first); a step
 /// `before` refuses is not taken.
 fn prepare_destination(job: &Job, dst: &Checked, b: &Built, now: i64, before: &mut dyn FnMut(&'static str) -> Result<(), Failure>) -> Result<(), Failure> {
     let not_made = |what: &str, e: std::io::Error| Failure::refused(format!("The first run could not {what}, so nothing was backed up."), "not_made").with_path(&job.dest).with_detail(core::os_words(&e));
@@ -4931,7 +4931,7 @@ fn prepare_destination(job: &Job, dst: &Checked, b: &Built, now: i64, before: &m
     let fresh = || Marker { job: job.id.clone(), source: crate::job::default_name(&job.source), created: now, adopted: true };
     let marker = match &b.first {
         First::TakeOver { owner } => {
-            // The record of what was in it first: it is there before anything is touched (FS3).
+            // The record of what was in it first: it is there before anything is touched.
             if b.kept.is_empty() {
                 if let Ok((k, _)) = nt_rel(store.0, &wide("kept.txt"), DELETE_ | FILE_READ_ATTRIBUTES, SHARE_ALL, NT_OPEN, OPT_FILE | OPT_SYNC | OPT_AS_ITSELF) {
                     before("kept_list")?;
@@ -5064,7 +5064,7 @@ fn run_inner(q: &RunLine, s: &Services, hooks: &Hooks) -> Result<Outcome<J>, Fai
     let side_changed = || Failure::new("changed", "A folder of the job is another folder or volume than the plan's (another drive, a folder replaced, or the backup folder no longer as the plan's first run found it), so nothing was backed up; make a new plan.").with_state("side_changed");
     // Every rule plan judged, again, on a plan made again (`ready` in a plan file is never a key):
     // the same job, a whole plan, the same first run (or none), the same folders on the same volume
-    // (F20; a backup folder the first run makes has none yet), the job's own safety limit (Run
+    // (a backup folder the first run makes has none yet), the job's own safety limit (Run
     // anyway only for exactly the numbers the plan bound), space, and row for row the saved rows.
     let judge = |b: &Built| -> Result<Bound, Failure> {
         if !same_job(&b.job, &pf.job) {
@@ -5097,7 +5097,7 @@ fn run_inner(q: &RunLine, s: &Services, hooks: &Hooks) -> Result<Outcome<J>, Fai
         }
         Ok(bound)
     };
-    // The record that the backup may change from here, on the disk first (F17).
+    // The record that the backup may change from here, on the disk first.
     let start = (s.now)();
     let data = s.data_dir(&job.id);
     let mut mark = RunMark { state: "started".into(), plan: pf.id.clone(), job_id: job.id.clone(), job_name: job.name.clone(), owner_pid: Some(std::process::id()), owner_started: cli_runs::own_start(), ..RunMark::default() };
@@ -6278,7 +6278,7 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
         (target, to_c.shown(), name, restore_temp(), "name", None)
     };
     let folder = target.raw().ok_or_else(|| Failure::new("changed", "The folder changed while it was looked at, so nothing was written."))?;
-    // The record first (F17's order): pending, with its owner, before anything is made.
+    // The record first: pending, with its owner, before anything is made.
     let plans = plans_folder(s, true)?.ok_or_else(|| Failure::new("io", "VibeBackup's plans folder could not be made, so nothing was written."))?;
     let rid = (0..50).map(|k| format!("{:015}-{:05}", (s.now_ms)().max(0) + k, std::process::id() % 100_000)).find(|id| matches!(plans.read_capped(&format!("{id}.restore"), 16), Err(ReadRefusal::Missing))).ok_or_else(|| Failure::new("io", "No free record id, so nothing was written."))?;
     let mut rec = RestoreRec {
@@ -6884,7 +6884,7 @@ fn brief_of(r: &J) -> Option<RanBrief> {
 }
 
 /// A run whose copy is gone (killed, or ended by a crash the panic hook could not mark), settled
-/// (F22, `cli_runs::settle`: only once no copy holds the run's lock): its file rewritten from its
+/// (`cli_runs::settle`: only once no copy holds the run's lock): its file rewritten from its
 /// own typed fields with state failed and error io `ended_unfinished`; its run's record is settled
 /// too (`settle_orphans`). None when it could not be.
 fn settle_dead(cfg: &cli_runs::Config, host: &RunHost, id: &str) -> Option<cli_runs::Settle> {

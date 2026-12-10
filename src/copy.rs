@@ -173,7 +173,7 @@ pub fn copy_dir_attributes(src: &Path, dst: &Path) {
 }
 
 /// Is this file encrypted by Windows (EFS, `FILE_ATTRIBUTE_ENCRYPTED`)? A copy of an encrypted
-/// file to NTFS stays encrypted with this Windows account's key (X15WFS-6).
+/// file to NTFS stays encrypted with this Windows account's key.
 pub fn encrypted(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
@@ -190,7 +190,7 @@ pub fn stat(path: &Path) -> io::Result<(u64, u64)> {
 /// Which file or folder a path leads to (through links), to tell two paths to one folder from
 /// two folders: the volume's full serial and the 128-bit file id (`FileIdInfo`), and the
 /// volume's GUID name where Windows has one (local volumes; a sector clone keeps even the
-/// serial, but is mounted as a volume of its own). From VibeSync (SYA-2, SYR-4).
+/// serial, but is mounted as a volume of its own). From VibeSync.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub volume: u64,

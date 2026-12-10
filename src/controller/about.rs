@@ -35,7 +35,7 @@ impl About {
     /// `net::fetch_release_list`, and is the only place that names it.
     pub fn system(fetch: Fetcher<str, Fetched>) -> About {
         // The exe's identity as this process started from it, taken now, before an install
-        // could replace it, and handed to every check (FED3, RVD7).
+        // could replace it, and handed to every check.
         let started = crate::trust::exe_identity();
         About {
             // The shell can take a moment: never on the window's thread.
@@ -55,7 +55,7 @@ impl About {
 /// How often the app looks whether a running check has its answer.
 const CHECK_POLL_MS: u64 = 50;
 
-/// `fetch` on a thread of its own, waited for at most `deadline` (FETCH_DEADLINE, review RAB-3):
+/// `fetch` on a thread of its own, waited for at most `deadline` (FETCH_DEADLINE):
 /// past it the answer is `TimedOut`, whatever the site or a proxy is doing, and the thread is
 /// left to end by itself (the real fetcher's read loop stops at the same deadline, and WinHTTP's
 /// own timeouts bound each step); its late answer goes nowhere.
@@ -112,7 +112,7 @@ impl App {
         let (inspect, fetch, release) = (about.inspect.clone(), about.fetch.clone(), about.release.clone());
         std::thread::spawn(move || {
             let local = inspect(&true);
-            // The exe updated or replaced under this one while it ran: nothing to compare (FED3).
+            // The exe updated or replaced under this one while it ran: nothing to compare.
             let rows = if local.replaced {
                 crate::check::replaced_rows(&release, &local)
             } else {

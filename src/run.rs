@@ -226,7 +226,7 @@ pub fn dry_run(job: &Job, ctl: &Control) -> Result<Plan, String> {
     let ex = Exclusions::new(&job.exclusions);
     let token = plan::temp_token(&job.id);
     let dst_exists = reachable(&job.dest) && long(&job.dest).is_dir();
-    // As the run would take it: the run that adopts the destination (R3-BK-1).
+    // As the run would take it: the run that adopts the destination.
     let state = dest_state(&job.dest, &job.id);
     let adopts = match &state {
         DestState::Ours => jobs::read_marker(&job.dest).is_some_and(|m| !m.adopted),
@@ -234,7 +234,7 @@ pub fn dry_run(job: &Job, ctl: &Control) -> Result<Plan, String> {
         DestState::Foreign(_) | DestState::NotEmpty => job.adopt,
         _ => false,
     };
-    // What was in a folder taken over stays (FS3), in the dry run too.
+    // What was in a folder taken over stays, in the dry run too.
     let adopting = job.adopt && matches!(state, DestState::Foreign(_) | DestState::NotEmpty);
     let opt = Options { mode: job.mode, exclusions: &ex, hour_tolerance: job.hour_tolerance, token: &token, legacy_temps: dst_exists && adopts, list_theirs: adopting };
     let src = Counting { inner: FsLister::new(&job.source), ctl, side: Side::Source };
@@ -333,14 +333,14 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
         return out;
     }
     // The store is the app's own: one that is a link (planted beside a marker with this job's
-    // id) is never written, set aside into or pruned through (IN-VibeBackup-1).
+    // id) is never written, set aside into or pruned through.
     if let Some(link) = ctl.ops.is_none().then(|| versions::linked_store(&job.dest)).flatten() {
         fail(rec, format!("Cannot use {}: {}. Nothing was changed.", job.dest.display(), versions::linked_error(&link)), &mut out);
         return out;
     }
     // (With `ops` the caller has proved the destination this job's, its marker adopted.)
     let state = if ctl.ops.is_some() { DestState::Ours } else { dest_state(&job.dest, &job.id) };
-    // "Use this folder anyway" on a folder that has files (FS3): what is in it is not this job's.
+    // "Use this folder anyway" on a folder that has files: what is in it is not this job's.
     let adopting = job.adopt && matches!(state, DestState::Foreign(_) | DestState::NotEmpty);
     let claim = match state {
         DestState::Unreachable => {
@@ -386,9 +386,9 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
             return out;
         }
     };
-    // The run that adopts the destination (R3-BK-1) writes the marker, or finds an older build's
+    // The run that adopts the destination writes the marker, or finds an older build's
     // marker proving it this job's (and marks it adopted): both once the plan is made and what
-    // was already there is on record (FS3). Only in this run is an older build's untokenized
+    // was already there is on record. Only in this run is an older build's untokenized
     // `x.vbtmp` a leftover (Mirror mode; a removal, listed).
     let older = if claim || ctl.ops.is_some() { None } else { jobs::read_marker(&job.dest).filter(|m| !m.adopted) };
 
@@ -413,7 +413,7 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
         fail(rec, format!("{} ({})", why, job.source.display()), &mut out);
         return out;
     }
-    // FS3: what the folder held before this job took it over is never removed, replaced or
+    // What the folder held before this job took it over is never removed, replaced or
     // renamed. Put on record before the marker: a run cut short after it never forgets it.
     let kept = match ctl.ops.as_ref().map(|o| o.kept()).map(Ok).unwrap_or_else(|| kept_for(&job.dest, &p, adopting)) {
         Ok(k) => k,
@@ -537,7 +537,7 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
     out
 }
 
-// ---- what a folder held before this job took it over (FS3) ----
+// ---- what a folder held before this job took it over ----
 
 /// Why such a file is left where it is (the run's file list).
 pub const KEPT_NOTE: &str = "it was in this folder before this backup used it; left as it is";
@@ -548,7 +548,7 @@ pub const KEPT_CLASH: &str = "A file or folder of this name was in the backup fo
 /// before "Use this folder anyway" (a folder stands for all in it). Files that matched the
 /// source then are not on it: their contents are the source's. Everything else is, whether that
 /// run would have touched it or not: a later switch to Mirror, a file of that name new in the
-/// source, or an exclusion taken out must not reach it either (APA3).
+/// source, or an exclusion taken out must not reach it either.
 pub fn kept_path(dest: &Path) -> PathBuf {
     dest.join(plan::STORE_DIR).join("kept.txt")
 }
@@ -678,7 +678,7 @@ pub fn spare(p: &mut Plan, kept: &[String]) -> Vec<String> {
     spared
 }
 
-/// R3-BK-4: an overlap that could not be told while an end's drive or share does not open (it
+/// An overlap that could not be told while an end's drive or share does not open (it
 /// answered a look a moment ago: a share's hiccup) is a wait for that end, as for an unplugged
 /// drive. Anything else the check says fails the run.
 fn wait_instead(o: crate::job::Overlap, ends: [&Path; 2], opens: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
@@ -1019,7 +1019,7 @@ impl Exec<'_> {
                         self.rec.removed += files;
                     }
                 }
-                // X15WFS-6: said once in the run's summary (`summary`); the copy is not changed.
+                // An encrypted file: said once in the run's summary (`summary`); the copy is not changed.
                 if self.ctl.ops.as_ref().map_or_else(|| copy::encrypted(&self.at(rel)), |o| o.encrypted(rel)) {
                     self.rec.encrypted += 1;
                 }
@@ -1054,7 +1054,7 @@ pub fn summary(r: &Record) -> String {
         parts.push(format!("{} skipped", count(r.skipped)));
     }
     let line = parts.join(", ");
-    // X15WFS-6: files Windows keeps encrypted stay encrypted in the backup, said once.
+    // Files Windows keeps encrypted stay encrypted in the backup, said once.
     match r.encrypted {
         0 => line,
         1 => format!("{line}. 1 file copied is encrypted by Windows: it stays encrypted in the backup, so only this Windows account can open it."),

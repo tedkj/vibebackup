@@ -28,7 +28,7 @@ pub struct View {
 /// Makes `model` hold `want`, touching only the rows that differ: a row whose key is in both
 /// keeps its place in the model (its data is set only if it changed), so Slint keeps the item
 /// built for it. Replacing the whole model (or setting rows by position) rebuilds or renames
-/// items, and a screen reader then reads a toast that stayed out again (X15RFTP-2).
+/// items, and a screen reader then reads a toast that stayed out again.
 pub(crate) fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, want: &[T], same: impl Fn(&T, &T) -> bool) {
     for i in (0..model.row_count()).rev() {
         if let Some(row) = model.row_data(i)
@@ -125,7 +125,7 @@ impl App {
         }
         // The window opens at its preferred size; on a small or highly scaled screen that runs
         // past the taskbar, so the first window event once it is on screen fits it into the
-        // monitor's work area (X15A11Y-3), once per window (a start minimized waits until the
+        // monitor's work area, once per window (a start minimized waits until the
         // window is restored).
         {
             use crate::host;

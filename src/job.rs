@@ -68,7 +68,7 @@ pub fn new_id() -> String {
 /// makes 12 hex digits), and not a name Windows keeps for a device (`CON`, `NUL`, `COM1`, ...).
 /// Such an id is one plain folder name: no `.` (so never `.` or `..`), no separator, colon or
 /// drive, so the job's data folder (`job_dir`, which a delete removes whole) is always one folder
-/// inside the app's `jobs` folder (IN-VibeBackup-2, RIN2-4). The one rule for ids: every id read
+/// inside the app's `jobs` folder. The one rule for ids: every id read
 /// back goes through it (`Jobs::load`), and so does every delete (`remove_job_dir`).
 pub fn id_ok(id: &str) -> bool {
     let b = id.as_bytes();
@@ -78,7 +78,7 @@ pub fn id_ok(id: &str) -> bool {
 }
 
 /// Remove a job's data folder (`job_dir`) whole, and nothing else: an id that is not one of the
-/// app's (`id_ok`) removes nothing (RIN2-4), so a delete never leaves the job's own folder.
+/// app's (`id_ok`) removes nothing, so a delete never leaves the job's own folder.
 pub fn remove_job_dir(local_data: &Path, id: &str) -> std::io::Result<()> {
     if !id_ok(id) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a job id of this app's"));
@@ -115,7 +115,7 @@ pub struct Marker {
     pub job: String,
     pub source: String,
     pub created: i64,
-    /// A run of this build has taken the folder over (R3-BK-1): an older build's untokenized
+    /// A run of this build has taken the folder over: an older build's untokenized
     /// `x.vbtmp` is a leftover only in the run that adopts the destination, never after.
     /// Markers of older builds lack it.
     #[serde(default)]
@@ -194,7 +194,7 @@ pub fn dest_state(dest: &Path, job_id: &str) -> DestState {
 }
 
 /// The most a marker can be (ours are about 150 bytes): a bigger one is not ours, and is never
-/// read whole (it is on a backup drive or a share: IN-VibeBackup-3).
+/// read whole (it is on a backup drive or a share).
 const MARKER_MAX: u64 = 16 * 1024;
 
 /// The marker's text, at most `MARKER_MAX` bytes; a bigger one, or one that is not UTF-8, is
@@ -215,7 +215,7 @@ fn marker_text(r: impl std::io::Read) -> std::io::Result<String> {
 }
 
 /// The source as the marker names it: its folder's name only ("Projects", "Drive D"), never its
-/// whole path, which on a share every account that can read the share would see (SEC-Backup-1).
+/// whole path, which on a share every account that can read the share would see.
 fn source_name(source: &Path) -> String {
     default_name(source)
 }
@@ -305,7 +305,7 @@ pub enum Overlap {
     DestInSource,
     SourceInDest,
     /// A folder on the way could not be read: whether they overlap is not known, so the job is
-    /// refused as if they did (R2-BACKUP-6).
+    /// refused as if they did.
     Unknown,
 }
 
@@ -335,7 +335,7 @@ pub fn probe(job: &Job) -> Probe {
 pub fn overlap(source: &Path, dest: &Path) -> Option<Overlap> {
     use crate::scan::long;
     let ident = |p: &Path| crate::copy::identity(&long(p)).ok();
-    // An identity that cannot be read is unknown, never "no overlap" (R2-BACKUP-6).
+    // An identity that cannot be read is unknown, never "no overlap".
     let Some(src) = ident(source) else { return Some(Overlap::Unknown) };
     // The destination, or the nearest folder above it that is there.
     let a = dest.ancestors().find(|a| std::fs::symlink_metadata(long(a)).is_ok())?;
@@ -484,7 +484,7 @@ impl Jobs {
     fn tidy(mut j: Job) -> Job {
         j.schedule = j.schedule.sane();
         // Empty, or not one of ours (a hand edit, a tamper): it names the job's data folder,
-        // which a delete removes, so it gets a new one (IN-VibeBackup-2).
+        // which a delete removes, so it gets a new one.
         if !id_ok(&j.id) {
             j.id = new_id();
         }

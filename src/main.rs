@@ -14,7 +14,7 @@ use vibebackup::tray::{self, Tray};
 
 /// The real release-list fetcher (WinHTTP), the exe's alone: it is in no test build, not the
 /// lib's, not the integration tests', not this exe's own unit tests', so no test can go online
-/// (review RAB-2; tests/pe.rs checks this line).
+/// (tests/pe.rs checks this line).
 #[cfg(not(test))]
 mod net;
 
@@ -43,7 +43,7 @@ fn tell(text: &str) {
 }
 
 /// What a start beside a running VibeBackup says (None: nothing, it was asked to open its
-/// window, or this is a login start). Each fits its case (RI3-6).
+/// window, or this is a login start). Each fits its case.
 fn already_running(reach: Reach) -> Option<&'static str> {
     match reach {
         Reach::Asked | Reach::Quiet => None,
@@ -53,7 +53,7 @@ fn already_running(reach: Reach) -> Option<&'static str> {
     }
 }
 
-/// A login start that cannot run says so without a window (RI3-1), the way the app tells a
+/// A login start that cannot run says so without a window, the way the app tells a
 /// problem: its tray icon, red, and a balloon. A click on either (or the menu) shows the whole
 /// text, and the start leaves. With no tray, the message box.
 fn tell_at_login(text: &str) {
@@ -127,7 +127,7 @@ impl Shell for WindowsShell {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
-    // DLL hardening, first of all (VibeLink LINK-1): every DLL loaded from here on comes from
+    // DLL hardening, first of all: every DLL loaded from here on comes from
     // System32, never from the exe's own folder (the per-user install folder, which an elevated
     // VibeBackup runs from too). The static imports are covered by the link flag
     // /DEPENDENTLOADFLAG:0x800 (build.rs).
@@ -137,7 +137,7 @@ fn main() -> Result<(), slint::PlatformError> {
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     // No Windows "No Disk" box: a file call on an empty card reader or drive gets its error back
-    // instead of a modal box (review fix-popup, RX1). tests/pe.rs checks this block comes next.
+    // instead of a modal box. tests/pe.rs checks this block comes next.
     // SAFETY: a process-wide setting with a valid flag, the bits already set kept.
     unsafe {
         use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SEM_FAILCRITICALERRORS, SetErrorMode};
@@ -170,7 +170,7 @@ fn main() -> Result<(), slint::PlatformError> {
         (paths, name, autostart) = vibebackup::host::dev_overrides(&PathBuf::from(home));
     }
     // The probe hands back the value it was asked about, and `main` goes on with that one only: the
-    // old binding is gone (`dev_probe`, review RRF-2).
+    // old binding is gone (`dev_probe`).
     #[cfg(feature = "dev-hooks")]
     let paths = dev_probe(paths);
     // An update's installer: the running one quits (and is waited for) before its exe is replaced.
@@ -178,10 +178,10 @@ fn main() -> Result<(), slint::PlatformError> {
     if args.iter().any(|a| a == "--quit") {
         std::process::exit(instance::ask_to_quit(&name).code());
     }
-    // One scheduler per profile (RI2-2): the app lock first, then the events (RI3-6). A start
+    // One scheduler per profile: the app lock first, then the events. A start
     // beside a running VibeBackup asks it to open its window, or says where it is; at login it
-    // just leaves. A lock that cannot be taken for any other reason is said, at login too
-    // (RI3-1): a login start waits a little longer for a program that has the file open.
+    // just leaves. A lock that cannot be taken for any other reason is said, at login too:
+    // a login start waits a little longer for a program that has the file open.
     let wait = Duration::from_secs(if tray_only { 5 } else { 1 });
     let (inst, app_lock) = match instance::begin(&name, &paths.local_data, !tray_only, wait) {
         Begin::Run(i, l) => (i, l),
@@ -291,7 +291,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ran
 }
 
-/// Live checks only (review RRE-5, RRF-2): with VIBEBACKUP_DEV_PROBE set, `main` writes the
+/// Live checks only: with VIBEBACKUP_DEV_PROBE set, `main` writes the
 /// app's data folders, one a line on stdout, and ends (exit 0) right after the dev home, before
 /// any of them is used and before any window. Else it hands back the value it was given,
 /// unchanged, and `main` goes on with it (`let paths = dev_probe(paths);`), so the folders the

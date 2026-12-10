@@ -65,7 +65,7 @@ pub fn parse_hhmm(s: &str) -> Option<u32> {
     let (h, m) = if let Some((h, m)) = s.split_once([':', '.']) {
         (h, m)
     } else if s.len() == 4 && s.is_ascii() {
-        // Four ASCII characters (IN-VibeBackup-5): four bytes of any other text could split
+        // Four ASCII characters: four bytes of any other text could split
         // inside a character, which panics.
         s.split_at(2)
     } else {

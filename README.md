@@ -174,7 +174,7 @@ A real run against a test job (its paths shortened), trimmed where it says `...`
 > VibeBackup-cli.exe plan Projects --limit 2
 {
   "app": "vibebackup",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "contract": 2,
   "elevated": false,
   "command": "plan",
@@ -302,7 +302,7 @@ certificate's name; right-click the file, Properties › Digital Signatures). Co
 the one in `SHA256SUMS.txt` on the release page:
 
 ```powershell
-Get-FileHash .\VibeBackup_0.2.4_x64-setup.exe
+Get-FileHash .\VibeBackup_0.2.5_x64-setup.exe
 ```
 
 Builds are not reproducible yet. The hash and the signature show that your download is the

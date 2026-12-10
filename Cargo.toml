@@ -1,6 +1,6 @@
 [package]
 name = "vibebackup"
-version = "0.2.4"
+version = "0.2.5"
 description = "VibeBackup: Scheduled backups of your folders to another disk or a NAS, with old versions kept and nothing deleted by surprise."
 authors = ["Ted K. Johansen"]
 license = "AGPL-3.0-only"

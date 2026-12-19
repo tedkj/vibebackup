@@ -163,7 +163,7 @@ macro_rules! obj {
 
 // ---------- the command table (what the parser takes and help says) ----------
 
-const STATE_VALUES: &[&str] = &["never", "ok", "warnings", "failed", "held", "cancelled", "paused", "blind", "unusable"];
+const STATE_VALUES: &[&str] = &["never", "folders_changed", "ok", "warnings", "failed", "held", "cancelled", "paused", "blind", "unusable"];
 const LAST_RUN_VALUES: &[&str] = &["none", "finished", "unfinished"];
 const RUNNING_VALUES: &[&str] = &["not_told"];
 const RESULT_VALUES: &[&str] = &["ok", "warnings", "failed", "held", "cancelled"];
@@ -240,7 +240,7 @@ const JOBS: Cmd = Cmd {
     purpose: "The backup jobs saved in the VibeBackup window and how each one stands: its folders, mode, schedule and versions kept, whether it is paused, when it runs next and how its last run went (or that it did not finish). Reads only VibeBackup's own files: no source or destination is opened.",
     options: &[core::limit(1, 1000, 100, "How many jobs are listed.")],
     examples: &["jobs", "jobs --limit 10 --out jobs.json"],
-    result: "summary (counts only: never a job's name or a path), jobs_file (jobs.json read, missing, damaged or unreadable; damaged and unreadable list no job: the window keeps a damaged list aside and starts empty), jobs_in_file, jobs_read, jobs [ { id, name, usable (false: its saved id is not one VibeBackup can use, a hand edit say; never acted on), source, destination (the folders as saved, exactly), source_state and destination_state (path_state_values: whether the family's path rule takes the saved path, judged on its text, nothing opened; this_pc_share: a share on this PC itself, never opened), source_on_share, destination_on_share, mode, schedule { kind, minutes (every), at (daily, HH:MM local) }, keep_days (0: kept forever), safety { max_files, max_percent } (0 and 0: no safety limit), hour_tolerance, exclusions [ ], exclusions_total, use_anyway_pending (the window's Use this folder anyway awaits the job's first run), from_another_pc (true: a portable copy's job that another PC saved, or that has no PC saved with it: its folders are read as this PC's own, which may not be the folders the person meant, and the window holds its scheduled runs until the person runs it once there; plan and run take the job all the same and leave that as it is; always false for an installed copy), created, state (state_values), paused, run_anyway_pending (Run anyway was pressed after a held run and that run has not happened yet), next_run (null: manual, or not planned), running (always null: only VibeBackup itself can tell whether a run is going; the command line never opens a job's run lock just to look, since even a look can make the tray's own lock attempt fail), running_state (not_told), last_run (last_run_values: unfinished when a run left a file list newer than the last record: cut short by a crash or a kill, or going now), unfinished_run (that run's id), state_file, history_file, runs_total, last { id, start, end, result, message_code, history_line_failed, copied, new, changed, removed, versioned, failed, skipped, encrypted, bytes, would_remove, would_replace } | null } ], jobs_total, more. A job waiting for its drive or queued behind another run is known only to the tray (in memory), not here. At most 2 000 jobs are read, within 110 s: past either, error partial (too_many or time_limit) with the jobs read so far.",
+    result: "summary (counts only: never a job's name or a path), jobs_file (jobs.json read, missing, damaged or unreadable; damaged and unreadable list no job: the window keeps a damaged list aside and starts empty), jobs_in_file, jobs_read, jobs [ { id, name, usable (false: its saved id is not one VibeBackup can use, a hand edit say; never acted on), source, destination (the folders as saved, exactly), source_state and destination_state (path_state_values: whether the family's path rule takes the saved path, judged on its text, nothing opened; this_pc_share: a share on this PC itself, never opened), source_on_share, destination_on_share, mode, schedule { kind, minutes (every), at (daily, HH:MM local) }, keep_days (0: kept forever), safety { max_files, max_percent } (0 and 0: no safety limit), hour_tolerance, exclusions [ ], exclusions_total, use_anyway_pending (the window's Use this folder anyway awaits the job's first run), from_another_pc (true: a portable copy's job that another PC saved, or that has no PC saved with it: its folders are read as this PC's own, which may not be the folders the person meant, and the window holds its scheduled runs until the person runs it once there; plan and run take the job all the same and leave that as it is; always false for an installed copy), created, state (state_values; folders_changed: its source or destination was changed in its Settings and no run has started since, so last, if any, is a run of the old folders and says nothing about the new ones, as the window says it; paused wins over it), paused, run_anyway_pending (Run anyway was pressed after a held run and that run has not happened yet), next_run (null: manual, or not planned), running (always null: only VibeBackup itself can tell whether a run is going; the command line never opens a job's run lock just to look, since even a look can make the tray's own lock attempt fail), running_state (not_told), last_run (last_run_values: unfinished when a run left a file list newer than the last record: cut short by a crash or a kill, or going now), unfinished_run (that run's id), state_file, history_file, runs_total, last { id, start, end, result, message_code, history_line_failed, copied, new, changed, removed, versioned, failed, skipped, encrypted, bytes, would_remove, would_replace } | null } ], jobs_total, more. A job waiting for its drive or queued behind another run is known only to the tray (in memory), not here. At most 2 000 jobs are read, within 110 s: past either, error partial (too_many or time_limit) with the jobs read so far.",
     values: &[("state", STATE_VALUES), ("result", RESULT_VALUES), ("message_code", MESSAGE_VALUES), ("path_state", PATH_STATE_VALUES), ("jobs_file", FILE_VALUES), ("mode", MODE_VALUES), ("kind", SCHEDULE_VALUES), ("last_run", LAST_RUN_VALUES), ("running_state", RUNNING_VALUES)],
     ..Cmd::EMPTY
 };
@@ -2401,8 +2401,14 @@ fn standing(usable: bool, st: &StateFile, h: &History) -> &'static str {
     if matches!(st, StateFile::Unreadable) || h.file == "unreadable" {
         return "blind";
     }
-    if st.state().is_some_and(|s| s.paused) {
+    let js = st.state();
+    if js.as_ref().is_some_and(|s| s.paused) {
         return "paused";
+    }
+    // A run that started before the job's folders were changed in its Settings says nothing
+    // about the folders it has now.
+    if js.and_then(|s| s.since).is_some_and(|t| h.runs.last().is_none_or(|r| r.start < t)) {
+        return "folders_changed";
     }
     match h.runs.last() {
         None => "never",
@@ -2538,6 +2544,7 @@ fn jobs_summary(file: &JobsFile, tally: &[&'static str], in_file: usize, oldest_
         ("held", "stopped by the safety limit"),
         ("cancelled", "cancelled"),
         ("never", "not backed up yet"),
+        ("folders_changed", "not backed up since their folders were changed"),
         ("paused", "paused"),
         ("blind", "with saved state that could not be read"),
         ("unusable", "with an id VibeBackup cannot use"),

@@ -125,6 +125,9 @@ struct Active {
     ctl: Arc<Control>,
     /// The destination's drive or share: one run at a time each.
     volume: String,
+    /// The destination the run was started with: a "Use this folder anyway" it used up is
+    /// cleared only while the job still has it (Settings may give the job another one meanwhile).
+    dest: PathBuf,
 }
 
 /// A dialog's question waiting for its answer.
@@ -614,7 +617,7 @@ impl App {
             ctl.before_step = Some(Box::new(move |rel: &str| h(rel)));
         }
         let ctl = Arc::new(ctl);
-        self.active.borrow_mut().insert(id.to_string(), Active { ctl: ctl.clone(), volume });
+        self.active.borrow_mut().insert(id.to_string(), Active { ctl: ctl.clone(), volume, dest: j.dest.clone() });
         let (tx, wake, zone, data, start) = (self.tx.clone(), self.env.wake.clone(), self.env.zone.clone(), self.data_dir(id), self.now());
         let jid = id.to_string();
         std::thread::spawn(move || {
@@ -758,7 +761,7 @@ impl App {
     }
 
     fn ran(&self, id: &str, out: run::Output) {
-        self.active.borrow_mut().remove(id);
+        let started = self.active.borrow_mut().remove(id).map(|a| a.dest);
         let again = self.again.borrow_mut().remove(id);
         let Some(j) = self.job(id) else {
             // Removed while it ran: its history goes now.
@@ -776,7 +779,10 @@ impl App {
             }
         }
         if out.claimed {
-            if let Some(jj) = self.jobs.borrow_mut().iter_mut().find(|x| x.id == id) {
+            // The yes was for the folder this run claimed. One given since for another folder
+            // (the job's Into changed while it ran) is still to be used by the next run.
+            let same = |d: &Path| started.as_deref().is_none_or(|s| crate::exclude::fold(&s.to_string_lossy()) == crate::exclude::fold(&d.to_string_lossy()));
+            if let Some(jj) = self.jobs.borrow_mut().iter_mut().find(|x| x.id == id && same(&x.dest)) {
                 jj.adopt = false;
             }
             let _ = self.save_jobs();

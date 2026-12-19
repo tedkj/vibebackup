@@ -243,6 +243,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }),
         step_hook: None,
         about: vibebackup::controller::About::system(fetch),
+        stick: place.portable() && vibebackup::portable::on_removable(&exe),
         place,
     };
     let app = App::new(env);

@@ -52,7 +52,8 @@ own account cannot write.
   Windows: its jobs run on their schedule while it is open. Its locks are plain files in
   `VibeBackup-data\local` that go when it closes, so it works on FAT32 and exFAT sticks and for any
   Windows account. A folder on the stick's own drive is saved without its letter, so a job still
-  works when the stick gets another letter; folders on other drives are saved as typed. A job saved
+  works when the stick gets another letter; folders on other drives are saved as typed, and so is every folder when the
+  portable copy is on a fixed disk. A job saved
   on another PC does not run on its schedule until you press its Run once on this PC, since a
   folder such as `C:\Users\...` is another folder here (and a mirror would carry its removals into
   the backup); after that it is this PC's. The same goes for a job with no PC saved with it, such

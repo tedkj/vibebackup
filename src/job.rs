@@ -482,8 +482,11 @@ pub struct Jobs {
     path: PathBuf,
     /// The last load could not read the file: saving now would replace the user's list.
     unreadable: std::cell::Cell<bool>,
-    /// A portable copy's drive: its folders there are kept as `?:\...` (`Job::kept`).
+    /// A portable copy's drive: a folder read as `?:\...` is on it (`Job::resolved`).
     drive: Option<char>,
+    /// The drive whose folders are saved as `?:\...` (`Job::kept`): a stick's own. None for a
+    /// portable copy on a fixed disk, which saves every folder as typed.
+    keep: Option<char>,
     /// A portable copy that cannot write its folder: the list is read, never written, and a
     /// damaged one is left where it is.
     memory_only: bool,
@@ -497,7 +500,16 @@ impl Jobs {
     /// A portable copy's list (`drive`: the exe's drive letter; `memory_only`: its folder cannot
     /// be written).
     pub fn portable(path: PathBuf, drive: Option<char>, memory_only: bool) -> Jobs {
-        Jobs { path, unreadable: Default::default(), drive, memory_only }
+        Jobs { path, unreadable: Default::default(), drive, keep: drive, memory_only }
+    }
+
+    /// For a portable copy that is not on a removable disk: every folder is saved with its real
+    /// drive letter. A fixed disk keeps its letter, and a copy moved to another drive must not
+    /// take a folder of the same name there for the job's. A folder already saved as `?:\...`
+    /// is still read on the copy's drive.
+    pub fn typed_roots(mut self) -> Jobs {
+        self.keep = None;
+        self
     }
 
     pub fn is_memory_only(&self) -> bool {
@@ -553,7 +565,7 @@ impl Jobs {
         if self.memory_only {
             return Ok(());
         }
-        let kept: Vec<Job> = jobs.iter().map(|j| j.kept(self.drive)).collect();
+        let kept: Vec<Job> = jobs.iter().map(|j| j.kept(self.keep)).collect();
         crate::prefs::write_atomic(&self.path, &serde_json::to_vec_pretty(&kept).unwrap())
     }
 }

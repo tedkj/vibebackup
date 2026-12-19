@@ -338,10 +338,10 @@ const RESTORE: Cmd = Cmd {
         "restore Projects notes.txt --run 2026-11-24_090000 --to D:\\Restored --as \"notes (yesterday).txt\" --out restored.json",
         "restore Projects notes.txt --run 2026-11-24_090000 --to D:\\Restore\\Notes --replace",
     ],
-    result: "summary (the job's name and the size only, never a file name), job { id, name }, path (the version's path in the backup, as given), run, to (the folder, as checked; with --into-backup the backup folder), file (the copy's full path), set_aside (what was in its place and where it went: { name } of the file renamed beside it in --to, or { run_id } of the old versions folder the backup's file went to; null when nothing was there), bytes, verified (true: the copy's bytes are the kept version's, by SHA-256 of both), record (the restore's id in history).",
+    result: "summary (the job's name and the size only, never a file name), job { id, name }, path (the version's path in the backup, as given), run, to (the folder, as checked; with --into-backup the backup folder), file (the copy's full path), set_aside (what was in its place and where it went: { name } of the file renamed beside it in --to, or { run_id } of the old versions folder the backup's file went to; null when nothing was there, and summary then says nothing of setting aside), bytes, verified (true: the copy's bytes are the kept version's, by SHA-256 of both), record (the restore's id in history).",
     notes: &[
         "Refused, nothing written: usage (neither or both of --to and --into-backup), no_such_version (no old version at that path in that run: the path and the run must be exactly as versions lists them; a link on the way is none), exists (a file or folder of that name is in --to and no --replace, or a folder of that name with --replace: a folder is never renamed aside), into_backup_folder (--to is a job's backup folder or inside one), job_busy (--into-backup while the job's run lock is held: the tray's run or restore, or a command's), time_limit, changed_while_reading (the kept version changed while it was copied), not_verified (the copy's bytes were not the kept version's: the copy is removed), not_put_back (--into-backup: the copy could not take the file's place; the backup's file was put back), this_pc_share (--to is a share on this PC itself, also through a mapped drive letter: never opened), and the guard's states for --to (link, not_a_folder, no_folder, own_folder, system_folder when elevated, unknown_server for a share no saved job is on and no drive letter maps, ...).",
-        "Order: a pending record (history) first, then a temporary file made new inside the folder held open (~vb<12 hex>.tmp in --to; the job's own temporary name in the backup), filled from the kept version read as itself (no link followed) in parts, flushed, read back and compared, recorded copied, then the file there now renamed aside (beside it, or into old versions) and the copy renamed to its name by the folder's handle; never replacing anything. A restore killed before the rename can leave that temporary file (history names it in --to; in the backup the job's next run sets it aside); the file's own name is only ever the whole, checked copy; when the copy cannot take its name and the file renamed aside cannot be renamed back either, error.items names it ({ set_aside { name } }), as the record does. history settles a dead restore's record only when it has this app's own record shape, and calls it done only when the file is there with the copied hash.",
+        "Order: a pending record (history) first, then (--into-backup) the folders of the path that the backup no longer has made, and taken away again while empty when the restore is not done, and an unfinished copy of the job's own found at the temporary name moved to old versions (error.items names that folder, { set_aside { run_id } }, when the restore is then not done), then a temporary file made new inside the folder held open (~vb<12 hex>.tmp in --to; the job's own temporary name in the backup), filled from the kept version read as itself (no link followed) in parts, flushed, read back and compared, recorded copied, then the file there now renamed aside (beside it, or into old versions) and the copy renamed to its name by the folder's handle; never replacing anything. A restore killed before the rename can leave that temporary file (history names it in --to; in the backup the job's next run sets it aside); the file's own name is only ever the whole, checked copy; when the copy cannot take its name and the file renamed aside cannot be renamed back either, error.items names it ({ set_aside { name } }), as the record does. history settles a dead restore's record only when it has this app's own record shape, and calls it done only when the file is there with the copied hash.",
         "On a mapped drive or a saved job's share (the backup, or --to) Windows contacts that server as for any program; the window's Save as reaches the same places. Where the server gives no file ids, the kept version is proved unchanged between parts by its size and time alone.",
     ],
     values: &[("restore_state", RESTORE_STATE_VALUES)],
@@ -4199,6 +4199,18 @@ impl HandleOps {
         crate::plan::temp_name(rel, &self.token) == tmp_rel
     }
 
+    /// A folder this command made a moment ago taken away again, by its handle as itself: only a
+    /// plain folder, and only while empty (Windows deletes no folder that holds anything).
+    fn unmake_dir(&self, rel: &str) {
+        let (parents, name) = split_rel(rel);
+        let Ok(p) = self.parent(Side::Backup, &parents) else { return };
+        if let Ok((h, _)) = nt_rel(self.from(Side::Backup, &p), &wide(name), DELETE_ | FILE_READ_ATTRIBUTES, SHARE_ALL, NT_OPEN, OPT_DIR | OPT_SYNC | OPT_AS_ITSELF)
+            && h.attributes().is_some_and(|(a, _)| a & ATTR_DIRECTORY != 0 && a & ATTR_REPARSE == 0)
+        {
+            let _ = delete_open(&h);
+        }
+    }
+
     /// An old copy moved into this run's old versions, by handle: `rel` opened as itself through
     /// its folders, the store's `versions\<run id>\<rel's folders>` made one step at a time
     /// (a link or file in the way refuses), the entry renamed there (` (2)` and on when taken),
@@ -6198,10 +6210,10 @@ enum Target {
     Walked(guard::Walked),
     /// `--to` on a mapped drive or a saved job's share, opened as itself.
     Held(H),
-    /// `--into-backup`: the backup folder held (never deleting shared), its store, and the folder
-    /// below it the file goes back into (None: the backup folder itself). The run's operations
-    /// borrow the first two: they live as long as this.
-    Backup { root: H, store: H, folder: Option<H> },
+    /// `--into-backup`: the backup folder held (never deleting shared) and its store. The run's
+    /// operations borrow the two: they live as long as this. The folder below the backup folder
+    /// that the file goes back into is opened (made where missing) once the record is written.
+    Backup { root: H, store: H },
 }
 
 impl Target {
@@ -6210,9 +6222,9 @@ impl Target {
         match self {
             Target::Walked(w) => w.folder().map(|h| h.as_raw_handle() as HANDLE),
             Target::Held(h) => Some(h.0),
-            Target::Backup { root, store, folder } => {
+            Target::Backup { root, store } => {
                 let _ = store;
-                Some(folder.as_ref().map_or(root.0, |f| f.0))
+                Some(root.0)
             }
         }
     }
@@ -6261,24 +6273,13 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
             adopts: false,
             left_for_tray: Default::default(),
         };
+        // Nothing is made or moved in the backup here: that waits for the pending record below.
         let (parents, file) = split_rel(&q.path);
-        for k in 1..=parents.len() {
-            match crate::run::StepOps::make_dir(&ops, &parents[..k].join("\\")) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(Failure::new("io", "The folder the version goes back into could not be made in the backup, so nothing was written.").with_detail(core::os_words(&e)).with_path(&job.dest)),
-            }
-        }
         let run_id = crate::run::StepOps::fresh_run_id(&ops, &*s.zone, (s.now)());
         let tmp_rel = crate::plan::temp_name(&q.path, &token);
-        // A temp of the job's own at that name (a crashed run or restore) goes to old versions first.
-        if matches!(crate::run::StepOps::look(&ops, Side::Backup, &tmp_rel), Ok(Some(_))) {
-            ops.set_aside_at(&run_id, &tmp_rel).map(|_| ()).map_err(|e| Failure::new("io", "A temporary copy left in the backup could not be set aside, so nothing was written.").with_detail(core::os_words(&e)))?;
-        }
-        let folder = if parents.is_empty() { None } else { Some(dir_at(root.0, &parents, false).map_err(|e| Failure::new("io", "The folder the version goes back into could not be opened in the backup, so nothing was written.").with_detail(core::os_words(&e)))?) };
         let shown = parents.iter().fold(dst_c.shown(), |p, x| p.join(x));
         let tmp_name = split_rel(&tmp_rel).1.to_string();
-        (Target::Backup { root, store, folder }, shown, file.to_string(), tmp_name, "run_id", Some((ops, lock, run_id)))
+        (Target::Backup { root, store }, shown, file.to_string(), tmp_name, "run_id", Some((ops, lock, run_id)))
     } else {
         let Some(to_text) = q.to.as_ref() else { return Err(Failure::new("internal", INTERNAL)) };
         // --to: the path rule (an argument: a share on a server a saved job is on, or one with a
@@ -6354,7 +6355,7 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
         }
         (target, to_c.shown(), name, restore_temp(), "name", None)
     };
-    let folder = target.raw().ok_or_else(|| Failure::new("changed", "The folder changed while it was looked at, so nothing was written."))?;
+    let mut folder = target.raw().ok_or_else(|| Failure::new("changed", "The folder changed while it was looked at, so nothing was written."))?;
     // The record first: pending, with its owner, before anything is made.
     let plans = plans_folder(s, true)?.ok_or_else(|| Failure::new("io", "VibeBackup's plans folder could not be made, so nothing was written."))?;
     let rid = (0..50).map(|k| format!("{:015}-{:05}", (s.now_ms)().max(0) + k, std::process::id() % 100_000)).find(|id| matches!(plans.read_capped(&format!("{id}.restore"), 16), Err(ReadRefusal::Missing))).ok_or_else(|| Failure::new("io", "No free record id, so nothing was written."))?;
@@ -6377,7 +6378,36 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
     dev_pause(&s.paths.local_data, "restore-pending");
     let made = AtomicBool::new(false);
     let mut aside: Option<String> = None;
+    // Whether a file was in the restored file's place (and so was set aside).
+    let mut had_file = false;
+    // --into-backup: the folders this restore made in the backup, and the one the file goes into.
+    let mut made_dirs: Vec<String> = Vec::new();
+    let mut below: Option<H> = None;
     let outcome = (|| -> Result<u64, Failure> {
+        if let Some((ops, _, run_id)) = &into {
+            // The backup's folders below it opened as themselves, missing ones made.
+            let (parents, _) = split_rel(&q.path);
+            for k in 1..=parents.len() {
+                let rel = parents[..k].join("\\");
+                match crate::run::StepOps::make_dir(ops, &rel) {
+                    Ok(()) => made_dirs.push(rel),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(Failure::new("io", "The folder the version goes back into could not be made in the backup, so nothing was written.").with_detail(core::os_words(&e)).with_path(&job.dest)),
+                }
+            }
+            // A temp of the job's own at that name (a crashed run or restore) goes to old versions
+            // first; the record and a failure name that old versions folder.
+            let tmp_rel = crate::plan::temp_name(&q.path, &ops.token);
+            if matches!(crate::run::StepOps::look(ops, Side::Backup, &tmp_rel), Ok(Some(_))) {
+                ops.set_aside_at(run_id, &tmp_rel).map(|_| ()).map_err(|e| Failure::new("io", "A temporary copy left in the backup could not be set aside, so nothing was written.").with_detail(core::os_words(&e)))?;
+                aside = Some(run_id.clone());
+            }
+            if !parents.is_empty() {
+                let h = dir_at(ops.root(Side::Backup), &parents, false).map_err(|e| Failure::new("io", "The folder the version goes back into could not be opened in the backup, so nothing was written.").with_detail(core::os_words(&e)))?;
+                folder = h.0;
+                below = Some(h);
+            }
+        }
         let (bytes, sha) = copy_kept(&kept, folder, &temp, deadline, &made)?;
         rec.state = "copied".into();
         rec.bytes = Some(bytes);
@@ -6390,7 +6420,10 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
             let tmp_rel = crate::plan::temp_name(&q.path, &ops.token);
             return match crate::run::StepOps::put_in_place(ops, run_id, &q.path, &tmp_rel) {
                 Ok(had) => {
-                    aside = had.then(|| run_id.clone());
+                    had_file = had;
+                    if had {
+                        aside = Some(run_id.clone());
+                    }
                     Ok(bytes)
                 }
                 Err((e, _)) => Err(Failure::refused("The copy could not take the file's place in the backup (the backup's file was put back), so nothing was changed.", "not_put_back").with_detail(core::os_words(&e))),
@@ -6412,12 +6445,23 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
             }
             return Err(if e.kind() == std::io::ErrorKind::AlreadyExists { core::path_refusal(&APP, "restored file", Path::new(&name), guard::Refusal::Exists) } else { Failure::new("io", "The copy could not take its name, so it was removed and nothing was written.").with_detail(core::os_words(&e)) });
         }
+        had_file = aside.is_some();
         Ok(bytes)
     })();
     // The temp it made is never left on a failure this process lives through; one it did not make
     // (its name taken by something else) is never touched.
     if outcome.is_err() && made.load(Ordering::Relaxed) {
         delete_in(folder, &temp);
+    }
+    // Nor are the folders it made for a file that then did not go back: deepest first, each only
+    // while empty.
+    drop(below);
+    if outcome.is_err()
+        && let Some((ops, _, _)) = &into
+    {
+        for rel in made_dirs.iter().rev() {
+            ops.unmake_dir(rel);
+        }
     }
     rec.ended_ms = Some((s.now_ms)());
     rec.owner_pid = None;
@@ -6441,7 +6485,7 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
     let file = to_shown.join(&name);
     let aside_json = aside.map_or(J::Null, |a| J::Obj(vec![(set_aside_word.to_string(), J::from(a))]));
     Ok(J::result(
-        format!("{}: an old version ({}) was put back as a checked copy, byte for byte; what was in its place was set aside, never removed.", named(&job), crate::format::bytes(bytes)),
+        format!("{}: an old version ({}) was put back as a checked copy, byte for byte{}.", named(&job), crate::format::bytes(bytes), if had_file { "; what was in its place was set aside, never removed" } else { "" }),
         vec![
             ("job", job_ref(&job)),
             ("path", J::from(q.path.clone())),

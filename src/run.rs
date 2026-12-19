@@ -618,8 +618,17 @@ fn on_record(kept: &std::collections::HashSet<String>, rel: &str) -> bool {
     kept.contains(&f) || f.char_indices().any(|(i, c)| c == '\\' && kept.contains(&f[..i]))
 }
 
+/// A folder that has something on the record somewhere inside it. The record lists a file inside
+/// a folder both sides had by the file's own path, so the folder's name is not on it.
+fn holds_record(kept: &std::collections::HashSet<String>, rel: &str) -> bool {
+    let inside = format!("{}\\", crate::exclude::fold(rel));
+    kept.iter().any(|k| k.starts_with(&inside))
+}
+
 /// Take out of `p` every step that would remove, replace or rename something on the record (or
-/// in a folder on it), with its counts. A removal is left out (returned, for the file list); a
+/// in a folder on it), with its counts. So is a step that would remove, replace or rename a
+/// whole folder with something on the record inside it: the folder goes to old versions in one
+/// piece, and what is on the record would go with it, so the folder stays as it is. A removal is left out (returned, for the file list); a
 /// copy that would replace one becomes a problem: that file is not backed up, and says why.
 /// Public for the command line's dry run (src/cli.rs), which lists both trees without following
 /// a link and reads `kept.txt` through its own guard, then spares as `dry_run` does.
@@ -632,13 +641,16 @@ pub fn spare(p: &mut Plan, kept: &[String]) -> Vec<String> {
     let mut problems = Vec::new();
     let ops = std::mem::take(&mut p.ops);
     for o in ops {
+        // The path the step touches, and whether it may be a whole folder.
         let touched = match &o {
-            Op::Remove { rel, .. } | Op::Leftover { rel, .. } => Some(rel),
-            Op::Copy { rel, change: Change::Changed | Change::ReplacesDir { .. }, .. } => Some(rel),
-            Op::Rename { from, .. } => Some(from),
+            Op::Remove { rel, dir, .. } => Some((rel, *dir)),
+            Op::Leftover { rel, .. } => Some((rel, false)),
+            Op::Copy { rel, change: Change::ReplacesDir { .. }, .. } => Some((rel, true)),
+            Op::Copy { rel, change: Change::Changed, .. } => Some((rel, false)),
+            Op::Rename { from, .. } => Some((from, true)),
             _ => None,
         };
-        if !touched.is_some_and(|t| on_record(&set, t)) {
+        if !touched.is_some_and(|(t, folder)| on_record(&set, t) || (folder && holds_record(&set, t))) {
             p.ops.push(o);
             continue;
         }

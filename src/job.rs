@@ -570,6 +570,10 @@ pub struct JobState {
     pub allow: Option<Allowance>,
     /// The last problem a notification was shown for: one per problem, not one per retry.
     pub notified: Option<String>,
+    /// When the job's source or destination was last changed in its Settings (Unix seconds). A
+    /// run that started before then was a backup of the old folders: until a later one ends, the
+    /// job is not said to be backed up.
+    pub since: Option<i64>,
 }
 
 /// What one "Run anyway" said yes to: the held run's removals and replacements.

@@ -605,9 +605,24 @@ impl App {
                 if old.as_ref().map(|o| fold(&o.dest.to_string_lossy())) != Some(fold(&j.dest.to_string_lossy())) {
                     self.waiting.borrow_mut().remove(&id);
                 }
+                // Other folders: the runs so far say nothing about them. The job is no longer said
+                // to be backed up, and, as for a new job, its first run with them starts at once
+                // (unless it is manual or paused; after the run in progress, if there is one).
+                let folders = |x: &Job| (fold(&x.source.to_string_lossy()), fold(&x.dest.to_string_lossy()));
+                let moved = old.as_ref().map(folders) != Some(folders(&j));
+                if moved {
+                    self.set_state(&id, move |s| s.since = Some(now));
+                }
                 self.say(format!("Saved {}.", j.name));
-                self.fill_form(&j, Some(id));
+                self.fill_form(&j, Some(id.clone()));
                 self.form_check();
+                if moved && j.schedule != Schedule::Manual && !self.state(&id).paused {
+                    if self.is_running(&id) {
+                        self.again.borrow_mut().insert(id);
+                    } else {
+                        self.start(&id);
+                    }
+                }
             }
         }
         self.refresh();

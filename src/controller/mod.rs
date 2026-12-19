@@ -79,6 +79,8 @@ const READ_ONLY: &str = "Portable, read-only: settings and jobs will not be kept
 
 /// A job a portable copy saved on another PC, on its card: it waits for a run by hand here.
 pub const FROM_ANOTHER_PC: &str = "Made on another PC: runs on its schedule once you run it here";
+/// A job's line when its source or destination was changed and no run has started since.
+pub const NOT_SINCE_MOVED: &str = "Not backed up since its folders were changed";
 
 pub(crate) enum Msg {
     Ran { job: String, out: run::Output },
@@ -155,6 +157,9 @@ pub struct App {
     queue: RefCell<Vec<String>>,
     /// Jobs whose source or destination drive is not there: what they wait for.
     pub(crate) waiting: RefCell<HashMap<String, PathBuf>>,
+    /// Jobs whose folders were changed while a run of the old ones was in progress: when that
+    /// run ends, the first run with the new folders follows a minute later.
+    pub(crate) again: RefCell<std::collections::HashSet<String>>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     pub(crate) view: RefCell<Option<View>>,
@@ -238,6 +243,7 @@ impl App {
             active: RefCell::default(),
             queue: RefCell::default(),
             waiting: RefCell::default(),
+            again: RefCell::default(),
             tx,
             rx,
             view: RefCell::default(),
@@ -750,6 +756,7 @@ impl App {
 
     fn ran(&self, id: &str, out: run::Output) {
         self.active.borrow_mut().remove(id);
+        let again = self.again.borrow_mut().remove(id);
         let Some(j) = self.job(id) else {
             // Removed while it ran: its history goes now.
             let _ = crate::job::remove_job_dir(&self.env.local, id);
@@ -772,6 +779,9 @@ impl App {
             let _ = self.save_jobs();
         }
         let Some(rec) = out.record else {
+            if again {
+                self.set_state(id, move |s| s.next = Some(now + schedule::CATCH_UP_DELAY));
+            }
             self.refresh();
             return;
         };
@@ -788,6 +798,9 @@ impl App {
                 _ => schedule::after_run(j.schedule, self.zone(), rec.start, now),
             };
             self.set_state(id, move |s| s.next = next);
+        }
+        if again {
+            self.set_state(id, move |s| s.next = Some(now + schedule::CATCH_UP_DELAY));
         }
         // One notification per problem, never for success.
         let problem = match rec.result {
@@ -837,6 +850,12 @@ impl App {
         self.recent.borrow().get(id).and_then(|v| v.last().cloned())
     }
 
+    /// The job's folders were changed in its Settings and no run has started since: its last
+    /// run, if any, was of the old folders.
+    fn moved(&self, id: &str) -> bool {
+        self.state(id).since.is_some_and(|t| self.last(id).is_none_or(|r| r.start < t))
+    }
+
     pub(crate) fn ticks(&self, id: &str) -> Vec<i32> {
         let r = self.recent.borrow();
         let Some(v) = r.get(id) else { return Vec::new() };
@@ -883,7 +902,9 @@ impl App {
         if let Some(why) = self.blind.borrow().get(&j.id) {
             return Standing { state: 3, line: format!("Could not read its saved state ({why}); trying again"), next: String::new(), progress: -2.0, held: false };
         }
-        let last = self.last(&j.id);
+        // A run that started before the job's folders were changed says nothing about them.
+        let moved = self.moved(&j.id);
+        let last = self.last(&j.id).filter(|_| !moved);
         let held = last.as_ref().is_some_and(|r| r.result == Outcome::Held);
         // A paused job is paused, whatever it was waiting for.
         if !st.paused
@@ -892,6 +913,7 @@ impl App {
             return Standing { state: 3, line: format!("Waiting for {}", w.display()), next, progress: -2.0, held: false };
         }
         let (mut state, line) = match &last {
+            None if moved => (0, NOT_SINCE_MOVED.to_string()),
             None => (0, "Not backed up yet".to_string()),
             Some(r) => {
                 let ago = format::ago(self.zone(), r.end, now);
@@ -983,7 +1005,8 @@ impl App {
             return (5, if all.len() == 1 { format!("{} is paused.", all[0].0.name) } else { "All backups are paused.".into() }, sub);
         }
         if let Some((j, _)) = all.iter().find(|(_, s)| s.state == 0) {
-            return (0, format!("{} has not been backed up yet.", j.name), sub);
+            let what = if self.moved(&j.id) { "has not been backed up since its folders were changed." } else { "has not been backed up yet." };
+            return (0, format!("{} {what}", j.name), sub);
         }
         // All good: as old as the least recent backup.
         let oldest = all.iter().filter(|(_, s)| s.state == 1).filter_map(|(j, _)| self.last(&j.id).map(|r| r.end)).min();

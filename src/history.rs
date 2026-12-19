@@ -98,12 +98,29 @@ pub fn may_be_cut(lines: usize, bytes: usize) -> bool {
     lines >= KEEP_RUNS || bytes >= KEEP_BYTES / 2
 }
 
+/// Whether the history does not end in a newline: its last line was torn by a crash or a power
+/// loss mid-write (cut short, or zeros where the text was). The next record then starts on a line
+/// of its own, or it would join the torn line and be lost with it.
+fn torn_end(f: &mut std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    if f.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0u8];
+    f.seek(SeekFrom::End(-1))?;
+    f.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
+}
+
 pub fn append(dir: &Path, r: &Record) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = runs_file(dir);
     let mut line = serde_json::to_vec(r).unwrap();
     line.push(b'\n');
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&path)?;
+    if torn_end(&mut f)? {
+        line.insert(0, b'\n');
+    }
     f.write_all(&line)?;
     drop(f);
     if std::fs::metadata(&path).map(|m| m.len() > TRIM_AT).unwrap_or(false) {
@@ -117,6 +134,10 @@ pub fn append(dir: &Path, r: &Record) -> std::io::Result<()> {
 /// itself (VibeBackup-cli.exe, by handle, under the job's run lock). The tray uses `append`.
 pub fn with_record(old: &[u8], r: &Record) -> Vec<u8> {
     let mut b = old.to_vec();
+    // A last line torn by a crash stays one damaged line of its own (see `torn_end`).
+    if b.last().is_some_and(|&c| c != b'\n') {
+        b.push(b'\n');
+    }
     b.extend(serde_json::to_vec(r).unwrap());
     b.push(b'\n');
     if b.len() as u64 > TRIM_AT {

@@ -607,6 +607,12 @@ pub enum Loaded {
 }
 
 pub fn read_state(dir: &Path) -> Loaded {
+    read_state_as(dir, true)
+}
+
+/// `read_state`; with `aside` false a damaged file is left where it is (a copy that must not
+/// write its folder: the defaults are used all the same).
+pub fn read_state_as(dir: &Path, aside: bool) -> Loaded {
     let path = dir.join("state.json");
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
@@ -616,7 +622,9 @@ pub fn read_state(dir: &Path) -> Loaded {
     match serde_json::from_slice::<JobState>(&bytes) {
         Ok(s) => Loaded::Ok(s),
         Err(_) => {
-            let _ = std::fs::rename(&path, crate::prefs::broken_path(&path));
+            if aside {
+                let _ = std::fs::rename(&path, crate::prefs::broken_path(&path));
+            }
             Loaded::Garbled(JobState::default())
         }
     }

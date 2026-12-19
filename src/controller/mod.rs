@@ -407,7 +407,9 @@ impl App {
     /// saved.
     fn load_job_files(&self, j: &Job) {
         let dir = self.data_dir(&j.id);
-        let (state, history) = (job::read_state(&dir), crate::history::try_load(&dir));
+        // A read-only copy changes nothing on disk: a damaged state.json stays where it is.
+        let read_only = self.env.place.read_only();
+        let (state, history) = (job::read_state_as(&dir, !read_only), crate::history::try_load(&dir));
         let why = match (&state, &history) {
             (job::Loaded::Unreadable(e), _) => Some(format!("state.json: {}", crate::copy::describe(e))),
             (_, Err(e)) => Some(format!("runs.jsonl: {}", crate::copy::describe(e))),
@@ -422,10 +424,8 @@ impl App {
         let mut st = match state {
             job::Loaded::Ok(s) => s,
             job::Loaded::Garbled(s) => {
-                self.pending.borrow_mut().push(format!(
-                    "The saved state of {} could not be read; it was kept as state.json.broken. Its schedule starts over, and a pause or a \"Run anyway\" is forgotten.",
-                    j.name
-                ));
+                let kept = if read_only { "." } else { "; it was kept as state.json.broken." };
+                self.pending.borrow_mut().push(format!("The saved state of {} could not be read{kept} Its schedule starts over, and a pause or a \"Run anyway\" is forgotten.", j.name));
                 s
             }
             job::Loaded::Unreadable(_) => unreachable!(),

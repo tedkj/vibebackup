@@ -561,11 +561,18 @@ impl Services {
     fn ready(&self) -> Result<(), Failure> {
         if let Some(dir) = &self.portable {
             let _ = crate::portable::make_data_root(dir);
-            if crate::portable::data_root_is_link(dir) {
-                return Err(Failure::refused("VibeBackup-data beside the exe leads elsewhere through a link, which the command line never follows, so nothing was done.", "link").with_path(&dir.join(crate::portable::DATA)));
-            }
         }
-        Ok(())
+        self.unlinked()
+    }
+
+    /// A portable copy whose `VibeBackup-data`, or its `config` or `local` folder, is a link is
+    /// refused (`portable::data_link`): asked before every command that reads or writes the
+    /// copy's folders, and again right before the first write.
+    fn unlinked(&self) -> Result<(), Failure> {
+        match self.portable.as_deref().and_then(crate::portable::data_link) {
+            Some(link) => Err(Failure::refused("VibeBackup-data beside the exe leads elsewhere through a link, which the command line never follows, so nothing was done.", "link").with_path(&link)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -891,6 +898,8 @@ fn body(l: Line, call: &Call, s: &Services, off_pc: &[PathBuf]) -> Outcome<J> {
         // the plans, the records or the runs): none of it is opened while one of VibeBackup's own
         // folders is not on this PC.
         _ if !off_pc.is_empty() => Outcome::fail(Failure::refused("One of VibeBackup's own folders is not on this PC (this user's profile is kept on a server), so the saved jobs were not read.", PROFILE_OFF_PC)),
+        // Nor through a link at a portable copy's data folder: not read, not written.
+        _ if let Err(f) = s.unlinked() => Outcome::fail(f),
         Line::JobList => jobs_cmd(s, call),
         Line::Plan { job, max, entries, run_anyway } => plan_cmd(&job, max, entries, run_anyway, s, call),
         Line::Run(q) => run_cmd(&q, s, &Hooks::none()),

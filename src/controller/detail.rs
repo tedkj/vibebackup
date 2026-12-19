@@ -333,8 +333,10 @@ impl App {
         }
         let (zone, now, data) = (self.env.zone.clone(), self.now(), self.data_dir(&j.id));
         // The job's run lock, held until the restore is done: no run of the job in another
-        // process, and no other restore of it, writes into the backup meanwhile.
-        let lock = match crate::instance::lock_run(&data, self.locks()) {
+        // process, and no other restore of it, writes into the backup meanwhile. A read-only
+        // copy takes none, as it takes no app lock: the lock is a file in its own folder, which
+        // it never writes (and no backup runs from it).
+        let lock = match if self.env.place.read_only() { Ok(None) } else { crate::instance::lock_run(&data, self.locks()).map(Some) } {
             Ok(l) => l,
             Err(e) if crate::instance::busy(&e) => {
                 self.toast(format!("{} is busy right now (another restore of it, or its lock is in use elsewhere). Wait until it ends, then restore.", j.name), ToastKind::Info);

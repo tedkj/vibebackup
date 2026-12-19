@@ -365,12 +365,16 @@ impl App {
 
     fn remove_job(&self, id: &str) {
         let running = self.is_running(id);
-        self.cancel(id);
         let name = self.job(id).map(|j| j.name).unwrap_or_default();
+        let before = self.jobs.borrow().clone();
         self.jobs.borrow_mut().retain(|j| j.id != id);
+        // Not saved, the job is still in jobs.json and comes back at the next start: it stays,
+        // with its run, state (paused, next run) and history, until a remove can be saved.
         if let Err(e) = self.save_jobs() {
-            self.toast(e, ToastKind::Error);
+            *self.jobs.borrow_mut() = before;
+            return self.toast(e, ToastKind::Error);
         }
+        self.cancel(id);
         self.states.borrow_mut().remove(id);
         self.blind.borrow_mut().remove(id);
         self.blind_changes.borrow_mut().remove(id);

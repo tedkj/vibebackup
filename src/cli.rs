@@ -298,7 +298,7 @@ const HISTORY: Cmd = Cmd {
         core::limit(1, 1000, 50, "How many runs are listed; with --run, how many lines of its file list."),
     ],
     examples: &["history Projects", "history Projects --limit 5", "history Projects --run 2026-11-24_090000 --limit 500"],
-    result: "summary (counts, times and the job's own name, cleaned and capped: never a file name), job { id, name }, running (null) and running_state (not_told), history_file (read, missing or unreadable), runs [ { id, start, end, result, message_code, history_line_failed, copied, new, changed, removed, versioned, failed, skipped, encrypted, bytes, would_remove, would_replace } ], runs_total, more, unfinished [ id ] (runs with a file list and no record, newest first, at most 20: cut short by a crash or a kill, or the run going now; never a run older than the oldest record, whose record a long history no longer keeps), unfinished_total, torn_lines (lines the engine did not finish writing), applies [ { plan, state (mark_values: claimed (checking, nothing changed yet), claiming (a first run claiming its backup folder now, each step in claim_steps written before it is taken: its process lives; one whose process ended is settled interrupted, or claim_unfinished when it had begun a step), started (running now: its process lives), done, refused (the run did not start: nothing changed; the plan may be run again), interrupted (its process ended first), claim_unfinished (a first run's claim took some steps on the backup folder and then stopped; the engine never ran; a plan is run once)), began (began_values, interrupted only: whether the run had begun changing the backup, by its file list), run_id, started, ended, result, message_code, counts, rows, stopped, claim_steps [ claim_step_values: made_folder, made_store, kept_list, others_set_aside, marker ] (a first run's claim: the steps it took), error { code, state } | null } ] (the command line's runs of this job, newest first, at most 20), applies_total, restores [ { id, state (restore_state_values: pending (copying now: its process lives), copied (checked, about to take its name), done, not_done, interrupted (its process ended first; settled by whether the file is there with the kept version's bytes, looked for only on this PC's disks)), path, run, to, file, temp (interrupted only: the temporary file it may have left in to, ~vb<12 hex>.tmp; never the file itself), into_backup, set_aside (the name the file in its place got beside it, or the old versions folder's run id; null), bytes, started, ended, error { code, state } | null } ] (at most 20), restores_total, settled (records settled by this command). With --run: run (as in runs, or null when only its file list is left), file_list (read, missing: pruned with the run's old versions, or unreadable), files [ { change, path, bytes, from (renamed), note, why, step, cause } ] (line_values, note_values, why_values, step_values, cause_values; failures first; the person's file names, exactly), files_total, more, failures [ { path, why, step, cause } ] (the record's own, at most 200), failures_total.",
+    result: "summary (counts, times and the job's own name, cleaned and capped: never a file name), job { id, name }, running (null) and running_state (not_told), history_file (read, missing or unreadable), runs [ { id, start, end, result, message_code, history_line_failed, copied, new, changed, removed, versioned, failed, skipped, encrypted, bytes, would_remove, would_replace } ], runs_total, more, unfinished [ id ] (runs with a file list and no record, newest first, at most 20: cut short by a crash or a kill, or the run going now; in a long history, cut back to its newest records, never a run older than the oldest record, whose record it no longer keeps), unfinished_total, torn_lines (lines the engine did not finish writing), applies [ { plan, state (mark_values: claimed (checking, nothing changed yet), claiming (a first run claiming its backup folder now, each step in claim_steps written before it is taken: its process lives; one whose process ended is settled interrupted, or claim_unfinished when it had begun a step), started (running now: its process lives), done, refused (the run did not start: nothing changed; the plan may be run again), interrupted (its process ended first), claim_unfinished (a first run's claim took some steps on the backup folder and then stopped; the engine never ran; a plan is run once)), began (began_values, interrupted only: whether the run had begun changing the backup, by its file list), run_id, started, ended, result, message_code, counts, rows, stopped, claim_steps [ claim_step_values: made_folder, made_store, kept_list, others_set_aside, marker ] (a first run's claim: the steps it took), error { code, state } | null } ] (the command line's runs of this job, newest first, at most 20), applies_total, restores [ { id, state (restore_state_values: pending (copying now: its process lives), copied (checked, about to take its name), done, not_done, interrupted (its process ended first; settled by whether the file is there with the kept version's bytes, looked for only on this PC's disks)), path, run, to, file, temp (interrupted only: the temporary file it may have left in to, ~vb<12 hex>.tmp; never the file itself), into_backup, set_aside (the name the file in its place got beside it, or the old versions folder's run id; null), bytes, started, ended, error { code, state } | null } ] (at most 20), restores_total, settled (records settled by this command). With --run: run (as in runs, or null when only its file list is left), file_list (read, missing: pruned with the run's old versions, or unreadable), files [ { change, path, bytes, from (renamed), note, why, step, cause } ] (line_values, note_values, why_values, step_values, cause_values; failures first; the person's file names, exactly), files_total, more, failures [ { path, why, step, cause } ] (the record's own, at most 200), failures_total.",
     values: &[("result", RESULT_VALUES), ("message_code", MESSAGE_VALUES), ("change", LINE_VALUES), ("note", NOTE_VALUES), ("why", WHY_VALUES), ("step", STEP_VALUES), ("cause", CAUSE_VALUES), ("mark", MARK_VALUES), ("claim_step", CLAIM_STEP_VALUES), ("began", BEGAN_VALUES), ("restore_state", RESTORE_STATE_VALUES)],
     ..Cmd::EMPTY
 };
@@ -1023,16 +1023,18 @@ fn read_state(job: &Job, s: &Services) -> StateFile {
 }
 
 /// A job's history as read: the records oldest first (a damaged line skipped, as `try_load`), how
-/// many lines were not records, and whether the file was there.
+/// many lines were not records, whether the file was there, and whether it can have been cut
+/// back to its newest records (`history::may_be_cut`).
 struct History {
     file: &'static str,
     runs: Vec<Record>,
     torn: u64,
+    cut: bool,
 }
 
 fn read_history(job: &Job, s: &Services) -> History {
     match read_own(&crate::history::runs_file(&s.data_dir(&job.id)), HISTORY_CAP, s) {
-        Ok(None) => History { file: "missing", runs: Vec::new(), torn: 0 },
+        Ok(None) => History { file: "missing", runs: Vec::new(), torn: 0, cut: false },
         Ok(Some(b)) => {
             let text = String::from_utf8_lossy(&b);
             let (mut runs, mut torn) = (Vec::new(), 0);
@@ -1042,9 +1044,10 @@ fn read_history(job: &Job, s: &Services) -> History {
                     Err(_) => torn += 1,
                 }
             }
-            History { file: "read", runs, torn }
+            let cut = crate::history::may_be_cut(runs.len() + torn as usize, b.len());
+            History { file: "read", runs, torn, cut }
         }
-        Err(_) => History { file: "unreadable", runs: Vec::new(), torn: 0 },
+        Err(_) => History { file: "unreadable", runs: Vec::new(), torn: 0, cut: false },
     }
 }
 
@@ -2453,7 +2456,7 @@ fn jobs_cmd(s: &Services, call: &Call) -> Outcome<J> {
         }
         let usable = crate::job::id_ok(&j.id);
         let dir = s.data_dir(&j.id);
-        let (st, h) = if usable { (read_state(j, s), read_history(j, s)) } else { (StateFile::Missing, History { file: "missing", runs: Vec::new(), torn: 0 }) };
+        let (st, h) = if usable { (read_state(j, s), read_history(j, s)) } else { (StateFile::Missing, History { file: "missing", runs: Vec::new(), torn: 0, cut: false }) };
         let (last, unfinished) = if usable { last_run(&dir, &h, s) } else { ("none", None) };
         let state = standing(usable, &st, &h);
         tally.push(state);
@@ -3506,16 +3509,17 @@ fn last_words(r: &Record, code: &str) -> String {
     }
 }
 
-/// Runs with a file list and no record (newest first): cut short, or going now. A list older
-/// than the oldest record is not one of them: a long history is cut back to its newest records
-/// (`history::append`) while the lists stay as long as the old versions do, so that run's
-/// record was cut, not lost.
+/// Runs with a file list and no record (newest first): cut short, or going now. In a history
+/// that can have been cut back to its newest records (`history::append`), a list older than the
+/// oldest record is not one of them: the lists stay as long as the old versions do, so that
+/// run's record was cut, not lost. A shorter history still holds the job's first record, so a
+/// list older than that is a run cut short before it.
 fn unfinished_lists(dir: &Path, h: &History, s: &Services) -> Vec<String> {
     let Ok(c) = guard::check_path(&dir.join("runs"), &s.cwd, s) else { return Vec::new() };
     let Ok(folder) = open_folder(&c) else { return Vec::new() };
     let Ok(entries) = list_dir(&folder, 100_000) else { return Vec::new() };
     let known: std::collections::HashSet<&str> = h.runs.iter().map(|r| r.id.as_str()).collect();
-    let oldest = known.iter().copied().filter(|id| crate::time::parse_run_id(id).is_some()).min().unwrap_or("");
+    let oldest = if h.cut { known.iter().copied().filter(|id| crate::time::parse_run_id(id).is_some()).min().unwrap_or("") } else { "" };
     let mut v: Vec<String> = entries
         .iter()
         .filter(|e| !e.dir() && !e.link())

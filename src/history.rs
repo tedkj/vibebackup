@@ -91,6 +91,13 @@ fn cut_back(b: &[u8]) -> Vec<u8> {
     (lines[from..].join("\n") + "\n").into_bytes()
 }
 
+/// Whether a history of this many lines and bytes can have been cut back: a cut leaves KEEP_RUNS
+/// lines, or close to KEEP_BYTES (less than one dropped line under it), and runs only add to
+/// that. A smaller history still holds the job's first record.
+pub fn may_be_cut(lines: usize, bytes: usize) -> bool {
+    lines >= KEEP_RUNS || bytes >= KEEP_BYTES / 2
+}
+
 pub fn append(dir: &Path, r: &Record) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = runs_file(dir);

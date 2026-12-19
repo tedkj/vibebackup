@@ -277,10 +277,9 @@ pub fn drive_of(p: &Path) -> Option<char> {
 /// kept `?:\Photos` cannot be mistaken for a real path.
 const SAME_DRIVE: &str = "?:\\";
 
-/// A folder as it is kept in jobs.json. A portable copy on a stick keeps a folder on
+/// A folder as it is kept in jobs.json. A portable copy keeps a folder on
 /// its own drive relative to that drive (`?:\Photos`), so it still works when the stick gets
-/// another letter; every other folder as typed. `exe_drive` is None for a copy on a fixed disk
-/// (`Jobs::typed_roots`): everything as typed.
+/// another letter; every other folder as typed.
 pub fn keep_root(root: &str, exe_drive: Option<char>) -> String {
     match (exe_drive, drive_of(Path::new(root))) {
         (Some(e), Some(d)) if e == d => format!("{SAME_DRIVE}{}", &root[3..]),

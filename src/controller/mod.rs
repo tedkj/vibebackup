@@ -69,10 +69,6 @@ pub struct Env {
     pub about: About,
     /// Installed, or a portable copy (and whether its folder can be written).
     pub place: crate::portable::Mode,
-    /// A portable copy that sits on a removable disk (`portable::on_removable`), not one made
-    /// portable on a fixed disk by the `portable` file: only a stick saves the folders on its
-    /// own drive without the letter.
-    pub stick: bool,
 }
 
 /// What a portable copy still leaves on a PC (the chip's tip).
@@ -232,10 +228,7 @@ impl App {
         let file = env.config.join("jobs.json");
         let store = match &env.place {
             crate::portable::Mode::Installed => Jobs::new(file),
-            m => {
-                let jobs = Jobs::portable(file, m.dir().and_then(crate::portable::drive_of), m.read_only());
-                if env.stick { jobs } else { jobs.typed_roots() }
-            }
+            m => Jobs::portable(file, m.dir().and_then(crate::portable::drive_of), m.read_only()),
         };
         let here = if env.place.portable() { crate::portable::machine_id() } else { None };
         Rc::new_cyclic(|me| App {

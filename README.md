@@ -55,7 +55,8 @@ own account cannot write.
   works when the stick gets another letter; folders on other drives are saved as typed. A job saved
   on another PC does not run on its schedule until you press its Run once on this PC, since a
   folder such as `C:\Users\...` is another folder here (and a mirror would carry its removals into
-  the backup); after that it is this PC's. A portable copy runs beside an installed one, each over
+  the backup); after that it is this PC's. The same goes for a job with no PC saved with it, such
+  as one in a job list copied over from an installed copy. A portable copy runs beside an installed one, each over
   its own jobs. On a stick that can't be written, the saved settings and jobs are read, changes
   last until VibeBackup closes, and no backup runs.
 

@@ -34,7 +34,8 @@ pub struct Job {
     /// job: the next run claims it (writes the marker) instead of refusing.
     pub adopt: bool,
     /// The PC a portable copy saved the job on (Windows' MachineGuid, `portable::machine_id`);
-    /// empty for an installed copy's job. On another PC the job does not run on its schedule
+    /// empty for an installed copy's job. On another PC (and in a portable copy when it is empty,
+    /// `from_another_pc`) the job does not run on its schedule
     /// until it is run once by hand there, which makes it that PC's: a folder such as
     /// `C:\Users\...` is another folder there, and a mirror would carry its removals into the
     /// backup.
@@ -84,10 +85,11 @@ impl Job {
         self
     }
 
-    /// Saved by a portable copy on another PC than `here` (this PC's id; None: unknown, or an
-    /// installed copy, which never asks).
+    /// Not saved by a portable copy on this PC, `here` (this PC's id; None: unknown, or an
+    /// installed copy, which never asks). A job with no PC recorded counts as another PC's: a job
+    /// list copied from an installed copy onto a stick names folders of the PC it came from.
     pub fn from_another_pc(&self, here: Option<&str>) -> bool {
-        !self.machine.is_empty() && here.is_some_and(|h| h != self.machine)
+        here.is_some_and(|h| h != self.machine)
     }
 }
 

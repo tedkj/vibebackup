@@ -45,9 +45,9 @@ own account cannot write.
   under your own `HKEY_CURRENT_USER\...\Run`, so VibeBackup starts in the tray at login.
 - Run from a USB stick (or with a file named `portable` next to the exe) it keeps its settings,
   jobs and history in `VibeBackup-data` beside the exe instead, and writes nothing to the PC's
-  profile or registry besides the backups you make. The PC's own disk never counts as a stick: on
-  the drive that holds Windows or your user profile, only the `portable` file makes a copy
-  portable. Windows itself still records that a program
+  profile or registry besides the backups you make. A copy on the drive that holds Windows or your
+  AppData folder is never taken for a stick; only a file named `portable` makes it portable.
+  Windows itself still records that a program
   ran (Prefetch, recent-programs lists) and the folders you pick. A portable copy never starts with
   Windows: its jobs run on their schedule while it is open. Its locks are plain files in
   `VibeBackup-data\local` that go when it closes, so it works on FAT32 and exFAT sticks and for any

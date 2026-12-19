@@ -83,6 +83,9 @@ const READ_ONLY: &str = "Portable, read-only: settings and jobs will not be kept
 
 /// A job a portable copy saved on another PC, on its card: it waits for a run by hand here.
 pub const FROM_ANOTHER_PC: &str = "Made on another PC: runs on its schedule once you run it here";
+/// A job with no PC saved with it (a job list copied from an installed copy), on its card: it
+/// waits the same way, but it may well have been made on this PC.
+pub const NO_PC_SAVED: &str = "Saved without a PC name: runs on its schedule once you run it here";
 /// A job's line when its source or destination was changed and no run has started since.
 pub const NOT_SINCE_MOVED: &str = "Not backed up since its folders were changed";
 
@@ -881,7 +884,7 @@ impl App {
             return "Waiting for its turn".into();
         }
         if j.from_another_pc(self.here()) {
-            return FROM_ANOTHER_PC.into();
+            return if j.machine.is_empty() { NO_PC_SAVED } else { FROM_ANOTHER_PC }.into();
         }
         if self.waiting.borrow().contains_key(&j.id) {
             return match st.next {

@@ -338,7 +338,7 @@ const RESTORE: Cmd = Cmd {
         "restore Projects notes.txt --run 2026-11-24_090000 --to D:\\Restored --as \"notes (yesterday).txt\" --out restored.json",
         "restore Projects notes.txt --run 2026-11-24_090000 --to D:\\Restore\\Notes --replace",
     ],
-    result: "summary (the job's name and the size only, never a file name), job { id, name }, path (the version's path in the backup, as given), run, to (the folder, as checked; with --into-backup the backup folder), file (the copy's full path), set_aside (what was in its place and where it went: { name } of the file renamed beside it in --to, or { run_id } of the old versions folder the backup's file went to; null when nothing was there, and summary then says nothing of setting aside), bytes, verified (true: the copy's bytes are the kept version's, by SHA-256 of both), record (the restore's id in history).",
+    result: "summary (the job's name and the size only, never a file name), job { id, name }, path (the version's path in the backup, as given), run, to (the folder, as checked; with --into-backup the backup folder), file (the copy's full path), set_aside (what was in its place and where it went: { name } of the file renamed beside it in --to, or { run_id } of the old versions folder the backup's file, or a leftover temporary copy of the job's own at its temporary name, went to (summary says which); null when nothing was there, and summary then says nothing of setting aside), bytes, verified (true: the copy's bytes are the kept version's, by SHA-256 of both), record (the restore's id in history).",
     notes: &[
         "Refused, nothing written: usage (neither or both of --to and --into-backup), no_such_version (no old version at that path in that run: the path and the run must be exactly as versions lists them; a link on the way is none), exists (a file or folder of that name is in --to and no --replace, or a folder of that name with --replace: a folder is never renamed aside), into_backup_folder (--to is a job's backup folder or inside one), job_busy (--into-backup while the job's run lock is held: the tray's run or restore, or a command's), time_limit, changed_while_reading (the kept version changed while it was copied), not_verified (the copy's bytes were not the kept version's: the copy is removed), not_put_back (--into-backup: the copy could not take the file's place; the backup's file was put back), this_pc_share (--to is a share on this PC itself, also through a mapped drive letter: never opened), and the guard's states for --to (link, not_a_folder, no_folder, own_folder, system_folder when elevated, unknown_server for a share no saved job is on and no drive letter maps, ...).",
         "Order: a pending record (history) first, then (--into-backup) the folders of the path that the backup no longer has made, and taken away again while empty when the restore is not done, and an unfinished copy of the job's own found at the temporary name moved to old versions (error.items names that folder, { set_aside { run_id } }, when the restore is then not done), then a temporary file made new inside the folder held open (~vb<12 hex>.tmp in --to; the job's own temporary name in the backup), filled from the kept version read as itself (no link followed) in parts, flushed, read back and compared, recorded copied, then the file there now renamed aside (beside it, or into old versions) and the copy renamed to its name by the folder's handle; never replacing anything. A restore killed before the rename can leave that temporary file (history names it in --to; in the backup the job's next run sets it aside); the file's own name is only ever the whole, checked copy; when the copy cannot take its name and the file renamed aside cannot be renamed back either, error.items names it ({ set_aside { name } }), as the record does. history settles a dead restore's record only when it has this app's own record shape, and calls it done only when the file is there with the copied hash.",
@@ -574,7 +574,14 @@ impl Services {
     /// copy's folders, and again right before the first write.
     fn unlinked(&self) -> Result<(), Failure> {
         match self.portable.as_deref().and_then(crate::portable::data_link) {
-            Some(link) => Err(Failure::refused("VibeBackup-data beside the exe leads elsewhere through a link, which the command line never follows, so nothing was done.", "link").with_path(&link)),
+            Some(link) => {
+                // Named as the folder that is the link: VibeBackup-data itself, or its config or local.
+                let what = match link.file_name().and_then(|n| n.to_str()) {
+                    Some(inner @ ("config" | "local")) => format!("The {inner} folder in VibeBackup-data beside the exe"),
+                    _ => "VibeBackup-data beside the exe".to_string(),
+                };
+                Err(Failure::refused(format!("{what} leads elsewhere through a link, which the command line never follows, so nothing was done."), "link").with_path(&link))
+            }
             None => Ok(()),
         }
     }
@@ -2853,7 +2860,8 @@ fn plan_cmd(text: &str, max: Duration, entries: u64, run_anyway: bool, s: &Servi
     // The window shows this and holds the job's schedule; here it is said, and nothing is held.
     let another_pc = job.from_another_pc(s.machine.as_deref());
     if another_pc {
-        summary.push_str(" This job was saved on another PC: its folders are read as this PC's own, and VibeBackup holds its scheduled runs until the person runs it once in the window.");
+        let saved_on = if job.machine.is_empty() { "without a PC name" } else { "on another PC" };
+        summary.push_str(&format!(" This job was saved {saved_on}: its folders are read as this PC's own, and VibeBackup holds its scheduled runs until the person runs it once in the window."));
     }
     match &saved {
         Some((id, _)) => summary.push_str(&format!(" Ready: run {id} carries it out.")),
@@ -6409,6 +6417,8 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
     let mut aside: Option<String> = None;
     // Whether a file was in the restored file's place (and so was set aside).
     let mut had_file = false;
+    // --into-backup: whether a leftover temporary copy of the job's own went to old versions.
+    let mut temp_aside = false;
     // --into-backup: the folders this restore made in the backup, and the one the file goes into.
     let mut made_dirs: Vec<String> = Vec::new();
     let mut below: Option<H> = None;
@@ -6430,6 +6440,7 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
             if matches!(crate::run::StepOps::look(ops, Side::Backup, &tmp_rel), Ok(Some(_))) {
                 ops.set_aside_at(run_id, &tmp_rel).map(|_| ()).map_err(|e| Failure::new("io", "A temporary copy left in the backup could not be set aside, so nothing was written.").with_detail(core::os_words(&e)))?;
                 aside = Some(run_id.clone());
+                temp_aside = true;
             }
             if !parents.is_empty() {
                 let h = dir_at(ops.root(Side::Backup), &parents, false).map_err(|e| Failure::new("io", "The folder the version goes back into could not be opened in the backup, so nothing was written.").with_detail(core::os_words(&e)))?;
@@ -6513,8 +6524,14 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
     })?;
     let file = to_shown.join(&name);
     let aside_json = aside.map_or(J::Null, |a| J::Obj(vec![(set_aside_word.to_string(), J::from(a))]));
+    let aside_words = match (had_file, temp_aside) {
+        (true, false) => "; what was in its place was set aside, never removed",
+        (true, true) => "; what was in its place and a leftover temporary copy were set aside, never removed",
+        (false, true) => "; a leftover temporary copy was set aside, never removed",
+        (false, false) => "",
+    };
     Ok(J::result(
-        format!("{}: an old version ({}) was put back as a checked copy, byte for byte{}.", named(&job), crate::format::bytes(bytes), if had_file { "; what was in its place was set aside, never removed" } else { "" }),
+        format!("{}: an old version ({}) was put back as a checked copy, byte for byte{aside_words}.", named(&job), crate::format::bytes(bytes)),
         vec![
             ("job", job_ref(&job)),
             ("path", J::from(q.path.clone())),

@@ -410,7 +410,7 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
         return out;
     }
     if let Some((_, why)) = p.problems.iter().find(|(rel, _)| rel.is_empty()) {
-        fail(rec, format!("{} ({})", why, job.source.display()), &mut out);
+        fail(rec, root_problem(why, job), &mut out);
         return out;
     }
     // What the folder held before this job took it over is never removed, replaced or
@@ -717,6 +717,13 @@ enum Stop {
 
 fn missing_source(job: &Job) -> String {
     format!("Cannot find the folder {} (moved or deleted?).", job.source.display())
+}
+
+/// What a run says when one of the job's own two folders could not be listed: the reason, and
+/// the folder it is about, which is the backup's when that is the one that did not list.
+fn root_problem(why: &str, job: &Job) -> String {
+    let which = if why.starts_with(plan::BACKUP_UNREAD) { &job.dest } else { &job.source };
+    format!("{} ({})", why, which.display())
 }
 
 /// Whether a run that ended so still prunes old versions. After a full disk above all: each

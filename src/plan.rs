@@ -238,6 +238,10 @@ fn count_tree(dst: &dyn Lister, rel: &str) -> Result<(u64, u64), (String, String
     Ok((files, bytes))
 }
 
+/// How the problem of a folder in the backup that could not be listed begins. For the job's own
+/// folder (rel "") it tells the run and the command line that the fault is the backup's side.
+pub const BACKUP_UNREAD: &str = "Could not read this folder in the backup";
+
 /// The problem a folder in the backup that cannot be counted gives: it stays as it is.
 fn uncounted(inner: &str, why: &str) -> String {
     format!("Could not read {inner} in the backup ({why}); this folder was left as it is.")
@@ -272,7 +276,7 @@ pub fn plan(src: &dyn Lister, dst: &dyn Lister, dst_exists: bool, opt: &Options)
             match dst.list(&rel) {
                 Ok(v) => v,
                 Err(e) => {
-                    p.problems.push((rel.clone(), format!("Could not read this folder in the backup: {}", crate::copy::describe(&e))));
+                    p.problems.push((rel.clone(), format!("{BACKUP_UNREAD}: {}", crate::copy::describe(&e))));
                     theirs_too(&mut p, rel);
                     continue;
                 }

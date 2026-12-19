@@ -2244,7 +2244,7 @@ fn message_code(r: &Record) -> (&'static str, bool) {
         _ if m.starts_with("Cannot read ") && m.contains("the list of files that were in this folder") => "kept_unreadable",
         _ if m.starts_with("Cannot write the list of files already in ") => "kept_not_written",
         _ if m.starts_with("Cannot write to ") => "dest_not_writable",
-        _ if m.starts_with("Cannot use ") => "dest_unreadable",
+        _ if m.starts_with("Cannot use ") || m.starts_with(crate::plan::BACKUP_UNREAD) => "dest_unreadable",
         _ if m.starts_with("Lost ") && m.contains(" during the run") => "lost",
         _ if m.contains("Free some space") => "disk_full",
         _ if m.starts_with("Could not read this folder") || m.starts_with("Cannot find the folder") => "source_unreadable",

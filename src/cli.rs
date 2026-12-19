@@ -94,8 +94,8 @@ pub const INTERNAL: &str = "Something went wrong inside VibeBackup; this is a bu
 const JOBS_CAP: u64 = 4 << 20;
 /// The most of a job's state.json read (the window's own is under 200 bytes).
 const STATE_CAP: u64 = 1 << 20;
-/// The most of a job's runs.jsonl read: the engine cuts it back to 5 000 lines once it passes
-/// 4 MiB, so it is never much more.
+/// The most of a job's runs.jsonl read: the engine cuts it back to 5 000 lines, and to 2 MiB,
+/// once it passes 4 MiB, so it is never much more.
 const HISTORY_CAP: u64 = 16 << 20;
 /// The most of a run's file list read (one line per file the run touched or skipped).
 const LIST_CAP: u64 = 1 << 30;

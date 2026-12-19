@@ -68,9 +68,28 @@ pub fn runs_file(dir: &Path) -> PathBuf {
     dir.join("runs.jsonl")
 }
 
-/// When the history passes this size it is cut back to its newest KEEP_RUNS lines.
+/// When the history passes this size it is cut back to its newest KEEP_RUNS lines, and of those
+/// to as many of the newest as fit in KEEP_BYTES.
 const TRIM_AT: u64 = 4 << 20;
 const KEEP_RUNS: usize = 5000;
+/// Half of TRIM_AT: a job whose every run records many failures writes long lines, and a cut by
+/// lines alone would leave its file past TRIM_AT (read and written whole again at every run, and
+/// in time larger than the command line reads). Half leaves room before the next cut.
+const KEEP_BYTES: usize = (TRIM_AT / 2) as usize;
+
+/// A history past TRIM_AT, cut back: its newest lines, at most KEEP_RUNS of them and at most
+/// KEEP_BYTES in all (the newest line always stays).
+fn cut_back(b: &[u8]) -> Vec<u8> {
+    let t = String::from_utf8_lossy(b);
+    let lines: Vec<&str> = t.lines().collect();
+    let mut from = lines.len().saturating_sub(KEEP_RUNS);
+    let mut size: usize = lines[from..].iter().map(|l| l.len() + 1).sum();
+    while size > KEEP_BYTES && from + 1 < lines.len() {
+        size -= lines[from].len() + 1;
+        from += 1;
+    }
+    (lines[from..].join("\n") + "\n").into_bytes()
+}
 
 pub fn append(dir: &Path, r: &Record) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -81,26 +100,20 @@ pub fn append(dir: &Path, r: &Record) -> std::io::Result<()> {
     f.write_all(&line)?;
     drop(f);
     if std::fs::metadata(&path).map(|m| m.len() > TRIM_AT).unwrap_or(false) {
-        let b = std::fs::read(&path)?;
-        let t = String::from_utf8_lossy(&b);
-        let lines: Vec<&str> = t.lines().collect();
-        let keep = lines[lines.len().saturating_sub(KEEP_RUNS)..].join("\n") + "\n";
-        crate::prefs::write_atomic(&path, keep.as_bytes())?;
+        crate::prefs::write_atomic(&path, &cut_back(&std::fs::read(&path)?))?;
     }
     Ok(())
 }
 
-/// The history file's bytes with `r` appended, exactly as `append` leaves the file (cut back to
-/// its newest `KEEP_RUNS` lines once it passes `TRIM_AT`), for a caller that writes the file
+/// The history file's bytes with `r` appended, exactly as `append` leaves the file (cut back by
+/// `cut_back` once it passes `TRIM_AT`), for a caller that writes the file
 /// itself (VibeBackup-cli.exe, by handle, under the job's run lock). The tray uses `append`.
 pub fn with_record(old: &[u8], r: &Record) -> Vec<u8> {
     let mut b = old.to_vec();
     b.extend(serde_json::to_vec(r).unwrap());
     b.push(b'\n');
     if b.len() as u64 > TRIM_AT {
-        let t = String::from_utf8_lossy(&b);
-        let lines: Vec<&str> = t.lines().collect();
-        return (lines[lines.len().saturating_sub(KEEP_RUNS)..].join("\n") + "\n").into_bytes();
+        return cut_back(&b);
     }
     b
 }

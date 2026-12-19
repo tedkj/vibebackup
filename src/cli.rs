@@ -2050,10 +2050,12 @@ fn spent_name(id: &str) -> String {
     format!("adopt-{id}.json")
 }
 
-/// The job as saved, hashed (SHA-256 of its JSON).
-fn job_hash(job: &Job) -> Option<String> {
+/// The job as saved, hashed (SHA-256 of its JSON as jobs.json keeps it, `Job::kept`: a portable
+/// copy's folder on its own drive without the drive letter, so the same saved job hashes the same
+/// whatever letter the stick has today). `drive`: the portable copy's drive (`Services::drive`).
+fn job_hash(job: &Job, drive: Option<char>) -> Option<String> {
     let mut d = Digest::new()?;
-    d.add(serde_json::to_string(job).ok()?.as_bytes()).then_some(())?;
+    d.add(serde_json::to_string(&job.kept(drive)).ok()?.as_bytes()).then_some(())?;
     d.hex()
 }
 
@@ -2077,7 +2079,10 @@ fn adopt_stands(job: &Job, s: &Services) -> bool {
         },
         Err(_) => return false,
     };
-    if r.job_id != job.id || Some(&r.job_hash) != job_hash(job).as_ref() {
+    // Saved again is the one thing that makes the yes fresh. (A record an older build wrote
+    // hashed the job with the letter of that day: still this job while the letter is the same.)
+    let saved_so = [job_hash(job, s.drive()), job_hash(job, None)].iter().flatten().any(|h| *h == r.job_hash);
+    if r.job_id != job.id || !saved_so {
         return true;
     }
     if r.done || r.owner_pid.is_some_and(|pid| (s.alive)(pid, r.owner_started)) {
@@ -2115,7 +2120,7 @@ fn spend_yes(job: &Job, folder: Option<FileId>, s: &Services) -> Result<(), Fail
     let plans = plans_folder(s, true).map_err(|f| unmarked(f.message.clone()))?.ok_or_else(|| unmarked("no plans folder".into()))?;
     let rec = SpentYes {
         job_id: job.id.clone(),
-        job_hash: job_hash(job).ok_or_else(|| unmarked("SHA-256 failed".into()))?,
+        job_hash: job_hash(job, s.drive()).ok_or_else(|| unmarked("SHA-256 failed".into()))?,
         folder: ident_text(folder),
         spent_ms: (s.now_ms)(),
         owner_pid: Some(std::process::id()),

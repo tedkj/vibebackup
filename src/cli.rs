@@ -373,7 +373,7 @@ const STOP: Cmd = Cmd {
 };
 
 const RUNS: Cmd = Cmd {
-    result: "summary; runs [ { id, file, state, stale, plan, summary } ]; runs_total; more; skipped (files that are not VibeBackup run files).",
+    result: "summary; runs [ { id, file, state, stale, plan, summary } ]; runs_total; cut (true when the runs folder held more entries than one listing reads: runs_total is then only the runs among those read, at least that many); more; skipped (files that are not VibeBackup run files).",
     ..core::RUNS
 };
 
@@ -7160,5 +7160,32 @@ fn runs_cmd(limit: usize, s: &Services) -> Result<J, Failure> {
         let shown = guard::check_path(file, &s.cwd, s).map(|c| c.shown()).unwrap_or_else(|_| file.to_path_buf());
         Some(obj! { "id" => id, "file" => core::lossy_os(shown.as_os_str()).0, "state" => r.state.word(), "stale" => stale, "plan" => r.plan.clone(), "summary" => r.summary() })
     })?;
-    Ok(core::runs_result(&APP, listing.total, listing.skipped, going, listing.more, listing.rows))
+    Ok(runs_result(listing, going))
+}
+
+/// `runs`' result: the family's (`core::runs_result`) with `cut` beside the total. A listing that
+/// was cut (the runs folder held more entries than one listing reads) saw only some of the runs:
+/// its total is at least that many, and the runs it did not read may be newer, so its summary
+/// claims neither "no runs", an exact count, nor "the newest". An ordinary listing's summary is
+/// the family's, word for word.
+fn runs_result(listing: cli_runs::Listing<J>, going: usize) -> J {
+    let cli_runs::Listing { rows, total, skipped, more, cut } = listing;
+    let runs = total.saturating_sub(skipped);
+    let summary = if cut {
+        let t = APP.title;
+        let skipped_text = match skipped {
+            0 => String::new(),
+            1 => format!(", 1 file skipped (not a {t} run file)"),
+            k => format!(", {k} files skipped (not {t} run files)"),
+        };
+        let s = if runs == 1 { "" } else { "s" };
+        match (runs, rows.len()) {
+            (0, _) => format!("The runs folder holds more entries than one listing reads, and none of those read is a run{skipped_text}."),
+            (n, 0) => format!("At least {n} run{s}, none listed; the runs folder holds more entries than one listing reads{skipped_text}."),
+            (n, l) => format!("At least {n} run{s}; the runs folder holds more entries than one listing reads, so the {l} listed may not be the newest, {going} of them going on{skipped_text}."),
+        }
+    } else {
+        core::runs_summary(&APP, total, skipped, rows.len(), going)
+    };
+    J::result(summary, vec![("runs", J::Arr(rows)), ("runs_total", J::from(runs)), ("cut", J::from(cut)), ("more", J::from(more)), ("skipped", J::from(skipped))])
 }

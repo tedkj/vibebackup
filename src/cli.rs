@@ -2094,8 +2094,11 @@ fn adopt_stands(job: &Job, s: &Services) -> bool {
         Err(_) => return false,
     };
     // Saved again is the one thing that makes the yes fresh. (A record an older build wrote
-    // hashed the job with the letter of that day: still this job while the letter is the same.)
-    let saved_so = [job_hash(job, s.drive()), job_hash(job, None)].iter().flatten().any(|h| *h == r.job_hash);
+    // hashed the job with the letter of that day: the same saved job under any letter is still
+    // this job, so the stick under another letter does not give the yes back.)
+    let kept = job.kept(s.drive());
+    let saved_so = [job_hash(job, s.drive()), job_hash(job, None)].iter().flatten().any(|h| *h == r.job_hash)
+        || ('A'..='Z').any(|l| job_hash(&kept.clone().resolved(Some(l)), None).is_some_and(|h| h == r.job_hash));
     if r.job_id != job.id || !saved_so {
         return true;
     }

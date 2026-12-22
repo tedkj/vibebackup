@@ -128,6 +128,8 @@ struct Active {
     /// The destination the run was started with: a "Use this folder anyway" it used up is
     /// cleared only while the job still has it (Settings may give the job another one meanwhile).
     dest: PathBuf,
+    /// When the job's folders were last changed, as saved when the run started (`JobState::since`).
+    since: Option<i64>,
 }
 
 /// A dialog's question waiting for its answer.
@@ -617,7 +619,7 @@ impl App {
             ctl.before_step = Some(Box::new(move |rel: &str| h(rel)));
         }
         let ctl = Arc::new(ctl);
-        self.active.borrow_mut().insert(id.to_string(), Active { ctl: ctl.clone(), volume, dest: j.dest.clone() });
+        self.active.borrow_mut().insert(id.to_string(), Active { ctl: ctl.clone(), volume, dest: j.dest.clone(), since: self.state(id).since });
         let (tx, wake, zone, data, start) = (self.tx.clone(), self.env.wake.clone(), self.env.zone.clone(), self.data_dir(id), self.now());
         let jid = id.to_string();
         std::thread::spawn(move || {
@@ -761,7 +763,7 @@ impl App {
     }
 
     fn ran(&self, id: &str, out: run::Output) {
-        let started = self.active.borrow_mut().remove(id).map(|a| a.dest);
+        let (started, since) = self.active.borrow_mut().remove(id).map(|a| (a.dest, a.since)).unzip();
         let again = self.again.borrow_mut().remove(id);
         let Some(j) = self.job(id) else {
             // Removed while it ran: its history goes now.
@@ -794,6 +796,16 @@ impl App {
             self.refresh();
             return;
         };
+        // The folders were changed before this run started, yet by the clock after it: the clock was
+        // ahead then and has been put right. The run was of the new folders, so it counts, here and
+        // for the command line, which reads the same state. (Changed again since: it does not.)
+        let start = rec.start;
+        if let Some(t) = since.flatten()
+            && t > start
+            && self.state(id).since == Some(t)
+        {
+            self.set_state(id, move |s| s.since = Some(start));
+        }
         {
             let mut r = self.recent.borrow_mut();
             let v = r.entry(id.to_string()).or_default();

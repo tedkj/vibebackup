@@ -192,7 +192,9 @@ pub struct Output {
     pub record: Option<Record>,
     /// The drive, share or folder the run is waiting for.
     pub waiting: Option<PathBuf>,
-    /// The run wrote this job's marker into a folder the user had said yes to.
+    /// The user's yes to a folder with files in it ("Use this folder anyway") is used up: the run
+    /// wrote this job's marker into it, or found the marker there already (the command line claims
+    /// a folder too, and cannot take the yes back out of the job list).
     pub claimed: bool,
 }
 
@@ -344,6 +346,7 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
     let state = if ctl.ops.is_some() { DestState::Ours } else { dest_state(&job.dest, &job.id) };
     // "Use this folder anyway" on a folder that has files: what is in it is not this job's.
     let adopting = job.adopt && matches!(state, DestState::Foreign(_) | DestState::NotEmpty);
+    out.claimed = job.adopt && state == DestState::Ours;
     let claim = match state {
         DestState::Unreachable => {
             out.waiting = Some(root_of(&job.dest));
@@ -429,7 +432,7 @@ pub fn run(req: &Request, ctl: &Control) -> Output {
         fail(rec, format!("Cannot write to {}: {}.", job.dest.display(), describe(&e)), &mut out);
         return out;
     }
-    out.claimed = adopting;
+    out.claimed |= adopting;
     let spared = spare(&mut p, &kept);
     // A "Run anyway" answers the stop it was asked about, not whatever this run would do.
     if let Verdict::Stop { remove, replace } = plan::check(&p, job.safety)

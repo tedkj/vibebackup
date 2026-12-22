@@ -250,6 +250,8 @@ pub fn dry_run(job: &Job, ctl: &Control) -> Result<Plan, String> {
         let mut kept = read_kept(&job.dest).map_err(|e| format!("Cannot read {}: {}.", kept_path(&job.dest).display(), describe(&e)))?;
         if adopting {
             kept.extend(was_there(&p));
+        } else {
+            kept.retain(|r| still_there(&job.dest, r));
         }
         spare(&mut p, &kept);
     }
@@ -586,6 +588,11 @@ pub fn was_there(p: &Plan) -> Vec<String> {
         .collect()
 }
 
+/// A line of the record still names something in the backup (or whether it does could not be told).
+fn still_there(dest: &Path, rel: &str) -> bool {
+    !matches!(std::fs::symlink_metadata(long(&dest.join(rel))), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The record this run goes by. Adopting: the old one (another job's, say) plus everything that
 /// was there and is not a file matching the source's (`was_there`), written before anything else. Otherwise the old one, less what is gone
 /// from the backup since (a name the user freed). Err: the run's message (nothing was changed).
@@ -595,7 +602,7 @@ fn kept_for(dest: &Path, p: &Plan, adopting: bool) -> Result<Vec<String>, String
     if adopting {
         kept.extend(was_there(p));
     } else {
-        kept.retain(|r| !matches!(std::fs::symlink_metadata(long(&dest.join(r))), Err(e) if e.kind() == std::io::ErrorKind::NotFound));
+        kept.retain(|r| still_there(dest, r));
     }
     let mut seen = std::collections::HashSet::new();
     kept.retain(|r| seen.insert(crate::exclude::fold(r)));

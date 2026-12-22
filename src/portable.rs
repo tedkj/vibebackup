@@ -81,7 +81,7 @@ fn volume_name_of_root(root: &[u16]) -> Option<String> {
 
 /// The root of the volume a path is on (`C:\`, or a folder another volume is mounted at),
 /// NUL-terminated.
-fn volume_root(path: &Path) -> Option<Vec<u16>> {
+pub(crate) fn volume_root(path: &Path) -> Option<Vec<u16>> {
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
     let p = crate::host::wide_path(path);
     let mut root = vec![0u16; 1024];

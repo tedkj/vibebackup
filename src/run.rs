@@ -875,7 +875,10 @@ impl Exec<'_> {
                             self.stop = Some(Stop::SourceLost);
                         }
                     }
-                    Err((e, what)) => self.failed(rel, &e, what),
+                    Err((e, what)) => {
+                        let e = copy::full_or_too_big(e, *size, || copy::fat_free_space(self.dest));
+                        self.failed(rel, &e, what);
+                    }
                 }
                 self.bytes_base += size;
                 self.copies_done += 1;

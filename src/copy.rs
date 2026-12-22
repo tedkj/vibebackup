@@ -15,6 +15,7 @@ pub const ERROR_SHARING_VIOLATION: i32 = 32;
 pub const ERROR_LOCK_VIOLATION: i32 = 33;
 pub const ERROR_HANDLE_DISK_FULL: i32 = 39;
 pub const ERROR_DISK_FULL: i32 = 112;
+pub const ERROR_FILE_TOO_LARGE: i32 = 223;
 pub const ERROR_REQUEST_ABORTED: i32 = 1235;
 
 /// A reason people can read, without the "(os error 32)".
@@ -30,6 +31,7 @@ pub fn describe(e: &io::Error) -> String {
         80 | 183 => "Something of that name is already there",
         206 => "The name is too long for the destination",
         123 => "The destination does not accept this name",
+        ERROR_FILE_TOO_LARGE => "Too large for the drive it goes to (a FAT32 drive holds files of up to 4 GB)",
         1920 => "The file cannot be accessed by the system",
         ERROR_REQUEST_ABORTED => "Cancelled",
         _ => "",
@@ -50,6 +52,31 @@ pub fn is_locked(e: &io::Error) -> bool {
 
 pub fn is_disk_full(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL))
+}
+
+/// The most one file can hold on a FAT or FAT32 drive: 4 GB less one byte.
+const FAT_FILE_MAX: u64 = u32::MAX as u64;
+
+/// A failed copy's "disk full" told from "this file is too big for that drive". Windows answers
+/// disk full when a file of 4 GB or more goes to a FAT32 drive (many USB sticks), however much
+/// room the drive has: freeing space never helps, and every later file would still fit. So a file
+/// past that limit (`size`) that failed as disk full on such a drive with room for all of it
+/// (`fat_free`, asked once the temp copy is gone) fails as too large instead, and the run goes on.
+/// Any other drive, too little room, a smaller file or another error stay as they are.
+pub fn full_or_too_big(e: io::Error, size: u64, fat_free: impl FnOnce() -> Option<u64>) -> io::Error {
+    if is_disk_full(&e) && size > FAT_FILE_MAX && fat_free().is_some_and(|f| f >= size) { io::Error::from_raw_os_error(ERROR_FILE_TOO_LARGE) } else { e }
+}
+
+/// The bytes free for this user on the drive a folder is on, when that drive is FAT or FAT32; None
+/// for any other file system, or when Windows does not say.
+pub fn fat_free_space(dir: &Path) -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    let root = crate::portable::volume_root(dir)?;
+    let mut name = [0u16; 32];
+    // SAFETY: a NUL-ended volume root, a buffer and its length; the other answers are not asked for.
+    let ok = unsafe { GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), name.as_mut_ptr(), name.len() as u32) } != 0;
+    let end = name.iter().position(|&c| c == 0).unwrap_or(0);
+    if ok && matches!(String::from_utf16_lossy(&name[..end]).as_str(), "FAT" | "FAT32") { crate::job::free_space(dir) } else { None }
 }
 
 pub fn is_cancelled(e: &io::Error) -> bool {

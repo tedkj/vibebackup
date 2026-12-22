@@ -178,7 +178,7 @@ const SCHEDULE_VALUES: &[&str] = &["every", "daily", "manual"];
 const OP_VALUES: &[&str] = &["remove", "remove_leftover", "copy", "rename", "set_aside_temp", "make_folder"];
 const CHANGE_VALUES: &[&str] = &["new", "changed", "replaces_folder"];
 const WHY_VALUES: &[&str] = &[
-    "not_found", "folder_missing", "access_denied", "in_use", "disk_full", "gone", "exists", "name_too_long", "bad_name", "system_access", "cancelled", "kept_changing", "unreadable_folder", "unreadable_backup_folder", "case_clash",
+    "not_found", "folder_missing", "access_denied", "in_use", "disk_full", "gone", "exists", "name_too_long", "bad_name", "system_access", "cancelled", "too_large", "kept_changing", "unreadable_folder", "unreadable_backup_folder", "case_clash",
     "not_unicode", "link_in_backup", "uncounted", "folder_in_backup", "file_in_backup", "kept_clash", "link_in_way", "changed_since_plan", "encrypted", "not_kept", "ea_not_copied", "other",
 ];
 const CAUSE_VALUES: &[&str] = &[
@@ -2319,6 +2319,7 @@ fn describe_code(t: &str) -> Option<&'static str> {
         "The name is too long for the destination" => "name_too_long",
         "The destination does not accept this name" => "bad_name",
         "The file cannot be accessed by the system" => "system_access",
+        "Too large for the drive it goes to (a FAT32 drive holds files of up to 4 GB)" => "too_large",
         "Cancelled" => "cancelled",
         LINK_IN_WAY => "link_in_way",
         CHANGED_SINCE_PLAN => "changed_since_plan",

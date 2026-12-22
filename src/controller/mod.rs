@@ -894,6 +894,10 @@ impl App {
         if self.queue.borrow().iter().any(|q| q == &j.id) {
             return "Waiting for its turn".into();
         }
+        // Nothing runs from a folder that cannot be written, by hand either.
+        if self.env.place.read_only() {
+            return "Doesn't run from here".into();
+        }
         if j.from_another_pc(self.here()) {
             return if j.machine.is_empty() { NO_PC_SAVED } else { FROM_ANOTHER_PC }.into();
         }

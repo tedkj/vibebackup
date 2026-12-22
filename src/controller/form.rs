@@ -552,6 +552,14 @@ impl App {
         // A job whose folders are chosen here is saved with this PC when portable; an edit that
         // keeps them keeps the job's PC (one from another PC waits for its Run here).
         let base = editing.as_deref().and_then(|id| self.job(id));
+        // A yes saved earlier on this visit that a run has used up since: the form still has its
+        // tick and its old look at the folder. It is not saved again, and the folder is looked at
+        // anew. (A yes given on this visit to the job's own folder is a new one.)
+        let had_yes = self.form.borrow().original.as_ref().is_some_and(|o| o.adopt);
+        if had_yes && base.as_ref().is_some_and(|b| !b.adopt && fold(&b.dest.to_string_lossy()) == fold(&j.dest.to_string_lossy())) {
+            j.adopt = false;
+            self.form.borrow_mut().probe_key.clear();
+        }
         if base.is_none_or(|b| b.source != j.source || b.dest != j.dest) {
             j.machine = self.saved_on();
         }

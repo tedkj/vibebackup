@@ -240,12 +240,12 @@ pub fn make_data_root(dir: &Path) -> std::io::Result<()> {
 
 /// The first of `<dir>\VibeBackup-data`, its `config` and its `local` that is a link (a junction
 /// or a symbolic link), each judged as itself. Everything a portable copy keeps is in those two
-/// folders, so a link at any of the three names leads all of it, or half of it, elsewhere.
+/// folders, so a link at any of the three names leads all of it, or half of it, elsewhere. A folder
+/// with a reparse tag that leads nowhere else (OneDrive marks its folders so) is a plain folder:
+/// `is_symlink` is true for the tags that are a name for another place only.
 pub fn data_link(dir: &Path) -> Option<PathBuf> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     let data = dir.join(DATA);
-    [data.clone(), data.join("config"), data.join("local")].into_iter().find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0))
+    [data.clone(), data.join("config"), data.join("local")].into_iter().find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
 }
 
 /// Whether `<dir>\VibeBackup-data`, or its `config` or `local` folder, is a link (`data_link`).

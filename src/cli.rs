@@ -3491,6 +3491,8 @@ fn history_cmd(text: &str, run: Option<&str>, s: &Services, call: &Call) -> Outc
                     let (code, _) = message_code(r);
                     format!("{name}: the run of {} {}.", crate::format::stamp(&*s.zone, r.start), last_words(r, code))
                 }
+                // Its record went when the long history was cut back (`unfinished_lists`).
+                None if h.cut && !unfinished.iter().any(|u| u == id) => format!("{name}: the run {id} is older than the history goes back: its record is no longer kept, only its file list."),
                 None => format!("{name}: the run {id} left a file list but no record: it was cut short, or it is going now."),
             };
             let failures: Vec<J> = rec.map(|r| r.failures.iter().map(|f| reason_json(&f.path, &f.reason)).collect()).unwrap_or_default();

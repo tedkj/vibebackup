@@ -313,7 +313,7 @@ const VERSIONS: Cmd = Cmd {
         MAX,
     ],
     examples: &["versions Projects", "versions Projects --find budget.xlsx", "versions Projects --find .docx --limit 20 --out versions.json"],
-    result: "summary (counts, times and the job's own name, cleaned and capped: never a file name), job { id, name }, destination { path, on_share }, find (as given, or null), complete, hits [ { path (the file's path in the backup, from the job's folder, as kept: a second copy set aside by one run ends in \" (2)\"), lossy (only when the name is not valid Unicode: no window can restore it), versions [ { run, set_aside, bytes, modified } ] (newest first, at most 50), versions_total } ], hits_total, more, runs (folders of old versions), versions_total, unread (folders of old versions that could not be read: the list may be short), links_skipped, online_only_folders, too_deep_folders, elapsed_ms. Refused as plan is when the destination is not this job's; error changed when it is replaced while it is read. Past --max or 2 000 000 entries: error partial (time_limit or entry_cap); folders deeper than 256 levels: error partial (depth_cap); the result kept.",
+    result: "summary (counts, times and the job's own name, cleaned and capped: never a file name), job { id, name }, destination { path, on_share }, find (as given, or null), complete, hits [ { path (the file's path in the backup, from the job's folder, as kept: a second copy set aside by one run ends in \" (2)\"), lossy (only when the name is not valid Unicode: no window can restore it), versions [ { run, set_aside, bytes, modified } ] (newest first, at most 50), versions_total } ], hits_total, more, runs (folders of old versions), versions_total, unread (folders of old versions that could not be read: the list may be short, and the error is partial, unreadable), links_skipped, online_only_folders, too_deep_folders, elapsed_ms. Refused as plan is when the destination is not this job's; error changed when it is replaced while it is read. Past --max or 2 000 000 entries: error partial (time_limit or entry_cap); folders deeper than 256 levels: error partial (depth_cap); the result kept.",
     ..Cmd::EMPTY
 };
 
@@ -3769,7 +3769,8 @@ fn versions_cmd(text: &str, find: Option<&str>, max: Duration, s: &Services, cal
         .collect();
     let short = budget.short();
     let name = named(&job);
-    let summary = match (&newest, list.len()) {
+    let mut summary = match (&newest, list.len()) {
+        (_, 0) if tally.unread > 0 => format!("{name}: no old version {}was found.", if find.is_some() { "with that text in its name " } else { "" }),
         (_, 0) if find.is_some() => format!("{name}: no old version in the backup has a name that holds that text."),
         (_, 0) => format!("{name}: the backup holds no old versions."),
         (Some(n), k) => format!(
@@ -3786,6 +3787,10 @@ fn versions_cmd(text: &str, find: Option<&str>, max: Duration, s: &Services, cal
         ),
         (None, _) => String::new(),
     };
+    // Unknown is never "none": the folders that could not be listed may hold more.
+    if tally.unread > 0 {
+        summary.push_str(&format!(" {} of old versions could not be read, so there may be more.", if tally.unread == 1 { "1 folder".to_string() } else { format!("{} folders", count(tally.unread)) }));
+    }
     let mut result = J::result(
         summary,
         vec![
@@ -3802,8 +3807,9 @@ fn versions_cmd(text: &str, find: Option<&str>, max: Duration, s: &Services, cal
     result.set("elapsed_ms", t0.elapsed().as_millis() as u64);
     partial(
         result,
-        short,
+        short.or((tally.unread > 0).then_some("unreadable")),
         &[
+            ("unreadable", "Some folders of old versions could not be read: what was found is kept, what is in them is not known."),
             ("time_limit", "The time limit (--max) came before the old versions were all looked at: what was found is kept, the rest was not looked at."),
             ("entry_cap", "There were more entries among the old versions than the command line lists in one go: what was found is kept."),
             ("depth_cap", "Some folders of old versions lie deeper than the command line walks: they were not looked at."),

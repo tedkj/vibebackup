@@ -607,11 +607,19 @@ impl App {
                 }
                 // Other folders: the runs so far say nothing about them. The job is no longer said
                 // to be backed up, and, as for a new job, its first run with them starts at once
-                // (unless it is manual or paused; after the run in progress, if there is one).
+                // (unless it is manual or paused; after the run in progress, if there is one). It is
+                // also due from now on, so one that cannot start now, or that a quit leaves behind,
+                // is tried again at the next beat and after a restart.
                 let folders = |x: &Job| (fold(&x.source.to_string_lossy()), fold(&x.dest.to_string_lossy()));
                 let moved = old.as_ref().map(folders) != Some(folders(&j));
                 if moved {
-                    self.set_state(&id, move |s| s.since = Some(now));
+                    let scheduled = j.schedule != Schedule::Manual;
+                    self.set_state(&id, move |s| {
+                        s.since = Some(now);
+                        if scheduled {
+                            s.next = Some(now);
+                        }
+                    });
                 }
                 self.say(format!("Saved {}.", j.name));
                 self.fill_form(&j, Some(id.clone()));

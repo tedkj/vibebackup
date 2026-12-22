@@ -970,13 +970,15 @@ impl App {
             (j, s)
         }).collect();
         // The next scheduled run, for the second line (for a job waiting for its drive, the next
-        // look for it: that is not a backup).
+        // look for it: that is not a backup). A job that only runs by hand here (`tick`) is not
+        // about to run, whatever its schedule says.
+        let by_hand = |j: &Job| self.env.place.read_only() || j.from_another_pc(self.here());
         let next = all
             .iter()
             .filter_map(|(j, _)| {
                 let st = self.state(&j.id);
                 let waits = self.waiting.borrow().get(&j.id).cloned();
-                if st.paused || self.is_running(&j.id) { None } else { st.next.map(|n| (n, j.name.clone(), waits)) }
+                if st.paused || self.is_running(&j.id) || by_hand(j) { None } else { st.next.map(|n| (n, j.name.clone(), waits)) }
             })
             .min();
         let sub = match next {
@@ -984,6 +986,8 @@ impl App {
             Some((n, name, None)) if n <= now + 30 => format!("Next backup now · {name}"),
             Some((n, name, None)) => format!("Next backup {} · {name}", format::at(self.zone(), n, now)),
             None if self.running_count() > 0 => String::new(),
+            None if self.env.place.read_only() => "Backups don't run from here".into(),
+            None if all.iter().any(|(j, _)| by_hand(j) && j.schedule != Schedule::Manual && !self.state(&j.id).paused) => "Waiting for a run by hand".into(),
             None => "No backups scheduled".into(),
         };
         let running: Vec<&(Job, Standing)> = all.iter().filter(|(_, s)| s.state == 2).collect();

@@ -6297,6 +6297,7 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
     // The kept version, found first (nothing is held or made for a version that is not there).
     let kept = Kept::find(&job, &dst_c, &q.run, &q.path)?;
     let own_name = String::from_utf16_lossy(&kept.name);
+    let mut into_source = false;
     // What the restore writes into, and as what.
     let (target, to_shown, name, temp, set_aside_word, into): (Target, PathBuf, String, String, &'static str, Option<IntoBackup>) = if q.into_backup {
         // The window's Restore: the job's run lock, the backup folder held, its folders below
@@ -6369,7 +6370,6 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
         // still that folder. A saved folder on a share is opened only when --to is on that very
         // share (by text), and only for a few seconds: an offline server never stalls a restore.
         let to_key = lent_raw(raw, place_key).ok_or_else(|| Failure::refused("Where the --to folder really is could not be told, so nothing was written.", "unknown_folder").with_path(given))?;
-        let mut into_source = false;
         for j in jobs.iter().filter(|j| crate::job::id_ok(&j.id)) {
             for (p, is_source) in [(&j.source, true), (&j.dest, false)] {
                 let Ok(c) = saved_path(p, &places, s) else { continue };
@@ -6501,12 +6501,14 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
                 }
             };
         }
-        // The file there now renamed beside it, never lost; then the copy takes the name.
-        aside = rename_beside_in(folder, &name, "before restore").map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists { core::path_refusal(&APP, "restored file", &to_shown.join(&name), guard::Refusal::Exists) } else { Failure::new("io", "The file there could not be renamed aside, so nothing was written.").with_detail(core::os_words(&e)) }
-        })?;
-        rec.aside = aside.clone().unwrap_or_default();
-        let _ = save(&rec);
+        // A name that was free before the copy may now belong to someone else.
+        if into_source || q.replace {
+            aside = rename_beside_in(folder, &name, "before restore").map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists { core::path_refusal(&APP, "restored file", &to_shown.join(&name), guard::Refusal::Exists) } else { Failure::new("io", "The file there could not be renamed aside, so nothing was written.").with_detail(core::os_words(&e)) }
+            })?;
+            rec.aside = aside.clone().unwrap_or_default();
+            let _ = save(&rec);
+        }
         if let Err(e) = rename_in(folder, &temp, &name) {
             // Put back; only when that works is nothing set aside (else the record and the error
             // name the file under the name it got beside it).

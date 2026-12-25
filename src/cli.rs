@@ -340,7 +340,7 @@ const RESTORE: Cmd = Cmd {
     ],
     result: "summary (the job's name and the size only, never a file name), job { id, name }, path (the version's path in the backup, as given), run, to (the folder, as checked; with --into-backup the backup folder), file (the copy's full path), set_aside (what was in its place and where it went: { name } of the file renamed beside it in --to, or { run_id } of the old versions folder the backup's file, or a leftover temporary copy of the job's own at its temporary name, went to (summary says which); null when nothing was there, and summary then says nothing of setting aside), bytes, verified (true: the copy's bytes are the kept version's, by SHA-256 of both), record (the restore's id in history).",
     notes: &[
-        "Refused, nothing written: usage (neither or both of --to and --into-backup), no_such_version (no old version at that path in that run: the path and the run must be exactly as versions lists them; a link on the way is none), exists (a file or folder of that name is in --to and no --replace, or a folder of that name with --replace: a folder is never renamed aside), into_backup_folder (--to is a job's backup folder or inside one), job_busy (--into-backup while the job's run lock is held: the tray's run or restore, or a command's), time_limit, changed_while_reading (the kept version changed while it was copied), not_verified (the copy's bytes were not the kept version's: the copy is removed), not_put_back (--into-backup: the copy could not take the file's place; the backup's file was put back), this_pc_share (--to is a share on this PC itself, also through a mapped drive letter: never opened), and the guard's states for --to (link, not_a_folder, no_folder, own_folder, system_folder when elevated, unknown_server for a share no saved job is on and no drive letter maps, ...).",
+        "Restore can stop for usage (neither or both of --to and --into-backup), no_such_version (no old version at that path in that run: the path and the run must be exactly as versions lists them; a link on the way is none), exists (a file or folder of that name is in --to and no --replace, or a folder of that name with --replace: a folder is never renamed aside), into_backup_folder (--to is a job's backup folder or inside one), job_busy (--into-backup while the job's run lock is held: the tray's run or restore, or a command's), time_limit, changed_while_reading (the kept version changed while it was copied), not_verified (the copy's bytes were not the kept version's: the copy is removed), not_put_back (--into-backup could not place the copy. If the previous file could not be confirmed in place, check the old versions folder named in set_aside), this_pc_share (--to is a share on this PC itself, also through a mapped drive letter: never opened), and the guard's states for --to (link, not_a_folder, no_folder, own_folder, system_folder when elevated, unknown_server for a share no saved job is on and no drive letter maps, ...).",
         "Order: a pending record (history) first, then (--into-backup) the folders of the path that the backup no longer has made, and taken away again while empty when the restore is not done, and an unfinished copy of the job's own found at the temporary name moved to old versions (error.items names that folder, { set_aside { run_id } }, when the restore is then not done), then a temporary file made new inside the folder held open (~vb<12 hex>.tmp in --to; the job's own temporary name in the backup), filled from the kept version read as itself (no link followed) in parts, flushed, read back and compared, recorded copied, then the file there now renamed aside (beside it, or into old versions) and the copy renamed to its name by the folder's handle; never replacing anything. A restore killed before the rename can leave that temporary file (history names it in --to; in the backup the job's next run sets it aside); the file's own name is only ever the whole, checked copy; when the copy cannot take its name and the file renamed aside cannot be renamed back either, error.items names it ({ set_aside { name } }), as the record does. history settles a dead restore's record only when it has this app's own record shape, and calls it done only when the file is there with the copied hash.",
         "On a mapped drive or a saved job's share (the backup, or --to) Windows contacts that server as for any program; the window's Save as reaches the same places. Where the server gives no file ids, the kept version is proved unchanged between parts by its size and time alone.",
     ],
@@ -2353,7 +2353,7 @@ fn reason_code(text: &str) -> Reason {
     if text.starts_with("Could not read ") && text.ends_with("this folder was left as it is.") {
         return r("uncounted", None, None);
     }
-    let steps: [(&str, &'static str); 10] = [
+    let steps: [(&str, &'static str); 11] = [
         ("Could not rename it in the backup", "rename"),
         ("Could not make the folder", "make_folder"),
         ("Could not look at it in the backup; left as it is", "look_backup"),
@@ -2363,6 +2363,7 @@ fn reason_code(text: &str) -> Reason {
         ("Could not set its time", "set_time"),
         ("Could not move the old copy to old versions", "set_aside_old"),
         ("Could not put the copy in place", "put_in_place"),
+        (ROLLBACK_FAILED, "put_in_place"),
         ("Not copied", "copy"),
     ];
     let (step, rest) = steps.iter().find_map(|(pre, step)| text.strip_prefix(&format!("{pre}: ")).map(|rest| (Some(*step), rest))).unwrap_or((None, text));
@@ -3911,6 +3912,7 @@ const CHANGED_SINCE_PLAN: &str = "changed since the plan; left as it is";
 /// it so that it stays encrypted in the backup.
 const ENCRYPTED: &str = "encrypted by Windows; VibeBackup's own run copies it";
 /// Why a step counts as failed after it was done: the old copy is not where it was moved.
+const ROLLBACK_FAILED: &str = "Could not put the old copy back";
 const NOT_KEPT: &str = "the old copy is not where it was moved; left as it is";
 
 const GENERIC_READ_: u32 = 0x8000_0000;
@@ -4307,7 +4309,8 @@ impl HandleOps {
             (None, None) => facts.0.is_some() && facts.1.is_some() && (h.attributes().map(|(a, _)| a & (ATTR_DIRECTORY | ATTR_REPARSE)), h.size_and_time()) == facts,
             _ => false,
         };
-        match open_look(&target, &wide(&put)) {
+        let reopened = open_look(&target, &wide(&put));
+        match reopened {
             Ok(h) if same(&h) => Ok((target, put)),
             _ => Err(std::io::Error::other(NOT_KEPT)),
         }
@@ -4528,9 +4531,10 @@ impl crate::run::StepOps for HandleOps {
         let moved = nt_rel(at, &wide(tmp_name), DELETE_ | FILE_READ_ATTRIBUTES, SHARE_ALL, NT_OPEN, OPT_FILE | OPT_SYNC | OPT_AS_ITSELF).and_then(|(t, _)| if t.attributes().is_some_and(|(a, _)| a & ATTR_REPARSE == 0) { rename_into(&t, at, name) } else { Err(in_way()) });
         if let Err(e) = moved {
             if let Some((dir, put)) = &aside
-                && let Ok((back, _)) = nt_rel(dir.0, &wide(put), DELETE_ | FILE_READ_ATTRIBUTES, SHARE_ALL, NT_OPEN, OPT_SYNC | OPT_AS_ITSELF)
+                && let Err(back) = nt_rel(dir.0, &wide(put), DELETE_ | FILE_READ_ATTRIBUTES, SHARE_ALL, NT_OPEN, OPT_SYNC | OPT_AS_ITSELF)
+                    .and_then(|(h, _)| rename_into(&h, at, name))
             {
-                let _ = rename_into(&back, at, name);
+                return Err((back, ROLLBACK_FAILED));
             }
             return Err((e, place));
         }
@@ -6417,6 +6421,9 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
         name: name.clone(),
         temp: if q.into_backup { String::new() } else { temp.clone() },
         into_backup: q.into_backup,
+        // After a lost connection or a crash this is where to look, even if the move could
+        // not be verified. The final record keeps it only if a file may still be there.
+        aside: into.as_ref().map(|(_, _, run)| run.clone()).unwrap_or_default(),
         owner_pid: Some(std::process::id()),
         owner_started: cli_runs::own_start(),
         started_ms: Some((s.now_ms)()),
@@ -6450,7 +6457,12 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
             // first; the record and a failure name that old versions folder.
             let tmp_rel = crate::plan::temp_name(&q.path, &ops.token);
             if matches!(crate::run::StepOps::look(ops, Side::Backup, &tmp_rel), Ok(Some(_))) {
-                ops.set_aside_at(run_id, &tmp_rel).map(|_| ()).map_err(|e| Failure::new("io", "A temporary copy left in the backup could not be set aside, so nothing was written.").with_detail(core::os_words(&e)))?;
+                ops.set_aside_at(run_id, &tmp_rel).map_err(|e| {
+                    if e.to_string() == NOT_KEPT {
+                        aside = Some(run_id.clone());
+                    }
+                    Failure::new("io", "The temporary copy in the backup could not be confirmed in old versions.").with_detail(core::os_words(&e))
+                })?;
                 aside = Some(run_id.clone());
                 temp_aside = true;
             }
@@ -6478,7 +6490,15 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
                     }
                     Ok(bytes)
                 }
-                Err((e, _)) => Err(Failure::refused("The copy could not take the file's place in the backup (the backup's file was put back), so nothing was changed.", "not_put_back").with_detail(core::os_words(&e))),
+                Err((e, step)) => {
+                    let message = if step == ROLLBACK_FAILED || e.to_string() == NOT_KEPT {
+                        aside = Some(run_id.clone());
+                        "Restore failed. Check the backup and the old versions folder named in set_aside for the previous file."
+                    } else {
+                        "The copy could not take the file's place in the backup."
+                    };
+                    Err(Failure::refused(message, "not_put_back").with_detail(core::os_words(&e)))
+                }
             };
         }
         // The file there now renamed beside it, never lost; then the copy takes the name.

@@ -298,7 +298,7 @@ const HISTORY: Cmd = Cmd {
         core::limit(1, 1000, 50, "How many runs are listed; with --run, how many lines of its file list."),
     ],
     examples: &["history Projects", "history Projects --limit 5", "history Projects --run 2026-11-24_090000 --limit 500"],
-    result: "summary (counts, times and the job's own name, cleaned and capped: never a file name), job { id, name }, running (null) and running_state (not_told), history_file (read, missing or unreadable), runs [ { id, start, end, result, message_code, history_line_failed, copied, new, changed, removed, versioned, failed, skipped, encrypted, bytes, would_remove, would_replace } ], runs_total, more, unfinished [ id ] (runs with a file list and no record, newest first, at most 20: cut short by a crash or a kill, or the run going now; in a long history, cut back to its newest records, never a run older than the oldest record, whose record it no longer keeps), unfinished_total, torn_lines (lines the engine did not finish writing), applies [ { plan, state (mark_values: claimed (checking, nothing changed yet), claiming (a first run claiming its backup folder now, each step in claim_steps written before it is taken: its process lives; one whose process ended is settled interrupted, or claim_unfinished when it had begun a step), started (running now: its process lives), done, refused (the run did not start: nothing changed; the plan may be run again), interrupted (its process ended first), claim_unfinished (a first run's claim took some steps on the backup folder and then stopped; the engine never ran; a plan is run once)), began (began_values, interrupted only: whether the run had begun changing the backup, by its file list), run_id, started, ended, result, message_code, counts, rows, stopped, claim_steps [ claim_step_values: made_folder, made_store, kept_list, others_set_aside, marker ] (a first run's claim: the steps it took), error { code, state } | null } ] (the command line's runs of this job, newest first, at most 20), applies_total, restores [ { id, state (restore_state_values: pending (copying now: its process lives), copied (checked, about to take its name), done, not_done, interrupted (its process ended first; settled by whether the file is there with the kept version's bytes, looked for only on this PC's disks)), path, run, to, file, temp (interrupted only: the temporary file it may have left in to, ~vb<12 hex>.tmp; never the file itself), into_backup, set_aside (the name the file in its place got beside it, or the old versions folder's run id; null), bytes, started, ended, error { code, state } | null } ] (at most 20), restores_total, settled (records settled by this command). With --run: run (as in runs, or null when only its file list is left), file_list (read, missing: pruned with the run's old versions, or unreadable), files [ { change, path, bytes, from (renamed), note, why, step, cause } ] (line_values, note_values, why_values, step_values, cause_values; failures first; the person's file names, exactly), files_total, more, failures [ { path, why, step, cause } ] (the record's own, at most 200), failures_total.",
+    result: "summary (counts, times and the job's own name, cleaned and capped: never a file name), job { id, name }, running (null) and running_state (not_told), history_file (read, missing or unreadable), runs [ { id, start, end, result, message_code, history_line_failed, copied, new, changed, removed, versioned, failed, skipped, encrypted, bytes, would_remove, would_replace } ], runs_total, more, unfinished [ id ] (runs with a file list and no record, newest first, at most 20: cut short by a crash or a kill, or the run going now; in a long history, cut back to its newest records, never a run older than the oldest record, whose record it no longer keeps), unfinished_total, torn_lines (lines the engine did not finish writing), applies [ { plan, state (mark_values: claimed (checking, nothing changed yet), claiming (a first run claiming its backup folder now, each step in claim_steps written before it is taken: its process lives; one whose process ended is settled interrupted, or claim_unfinished when it had begun a step), started (running now: its process lives), done, refused (the run did not start: nothing changed; the plan may be run again), interrupted (its process ended first), claim_unfinished (a first run's claim took some steps on the backup folder and then stopped; the engine never ran; a plan is run once)), began (began_values, interrupted only: whether the run had begun changing the backup, by its file list), run_id, started, ended, result, message_code, counts, rows, stopped, claim_steps [ claim_step_values: made_folder, made_store, kept_list, others_set_aside, marker ] (a first run's claim: the steps it took), error { code, state } | null } ] (the command line's runs of this job, newest first, at most 20), applies_total, restores [ { id, state (restore_state_values: pending (copying now: its process lives), copied (checked, about to take its name), done, not_done, interrupted (its process ended first; settled by whether the file is there with the kept version's bytes, looked for only on this PC's disks)), path, run, to, file, temp (interrupted only: the temporary file it may have left in to, ~vb<12 hex>.tmp; never the file itself), into_backup, set_aside (the name the file in its place got beside it, or the old versions folder's run id; null), possible_set_aside (an old versions folder to check if the restore was interrupted before the move could be confirmed; null otherwise), bytes, started, ended, error { code, state } | null } ] (at most 20), restores_total, settled (records settled by this command). With --run: run (as in runs, or null when only its file list is left), file_list (read, missing: pruned with the run's old versions, or unreadable), files [ { change, path, bytes, from (renamed), note, why, step, cause } ] (line_values, note_values, why_values, step_values, cause_values; failures first; the person's file names, exactly), files_total, more, failures [ { path, why, step, cause } ] (the record's own, at most 200), failures_total.",
     values: &[("result", RESULT_VALUES), ("message_code", MESSAGE_VALUES), ("change", LINE_VALUES), ("note", NOTE_VALUES), ("why", WHY_VALUES), ("step", STEP_VALUES), ("cause", CAUSE_VALUES), ("mark", MARK_VALUES), ("claim_step", CLAIM_STEP_VALUES), ("began", BEGAN_VALUES), ("restore_state", RESTORE_STATE_VALUES)],
     ..Cmd::EMPTY
 };
@@ -5915,6 +5915,9 @@ struct RestoreRec {
     /// What was in its place: the name it was renamed to beside it, or the old versions folder's
     /// run id (`--into-backup`); empty when nothing was there.
     aside: String,
+    /// A possible location while a move into versions has no recorded outcome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    possible_aside: Option<String>,
     owner_pid: Option<u32>,
     owner_started: Option<i64>,
     started_ms: Option<i64>,
@@ -5943,6 +5946,7 @@ fn restore_json(r: &RestoreRec, id: &str) -> Option<J> {
         "temp" => (state == "interrupted" && is_restore_temp(&r.temp)).then(|| r.temp.clone()),
         "into_backup" => r.into_backup,
         "set_aside" => (!r.aside.is_empty()).then(|| text(&r.aside)),
+        "possible_set_aside" => r.possible_aside.as_deref().map(text),
         "bytes" => r.bytes,
         "started" => ms_time(r.started_ms),
         "ended" => ms_time(r.ended_ms),
@@ -6421,9 +6425,6 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
         name: name.clone(),
         temp: if q.into_backup { String::new() } else { temp.clone() },
         into_backup: q.into_backup,
-        // After a lost connection or a crash this is where to look, even if the move could
-        // not be verified. The final record keeps it only if a file may still be there.
-        aside: into.as_ref().map(|(_, _, run)| run.clone()).unwrap_or_default(),
         owner_pid: Some(std::process::id()),
         owner_started: cli_runs::own_start(),
         started_ms: Some((s.now_ms)()),
@@ -6457,6 +6458,8 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
             // first; the record and a failure name that old versions folder.
             let tmp_rel = crate::plan::temp_name(&q.path, &ops.token);
             if matches!(crate::run::StepOps::look(ops, Side::Backup, &tmp_rel), Ok(Some(_))) {
+                rec.possible_aside = Some(run_id.clone());
+                save(&rec).map_err(|e| Failure::new("io", "The restore's recovery folder could not be recorded, so the old file was left in place.").with_state("unmarked").with_detail(at_words(&e)))?;
                 ops.set_aside_at(run_id, &tmp_rel).map_err(|e| {
                     if e.to_string() == NOT_KEPT {
                         aside = Some(run_id.clone());
@@ -6473,6 +6476,9 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
             }
         }
         let (bytes, sha) = copy_kept(&kept, folder, &temp, deadline, &made)?;
+        // Record where to look before touching the existing backup. A crash cannot
+        // tell whether the move finished, so this is distinct from a confirmed move.
+        rec.possible_aside = into.as_ref().map(|(_, _, run)| run.clone());
         rec.state = "copied".into();
         rec.bytes = Some(bytes);
         rec.sha256 = Some(sha);
@@ -6541,6 +6547,7 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
     rec.owner_pid = None;
     rec.owner_started = None;
     rec.aside = aside.clone().unwrap_or_default();
+    rec.possible_aside = None;
     match &outcome {
         Ok(_) => rec.state = "done".into(),
         Err(f) => {

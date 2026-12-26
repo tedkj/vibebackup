@@ -13,15 +13,27 @@ pub const DEVELOPER: [&str; 10] = ["node_modules", "target", "dist", ".next", ".
 /// Windows compares names by upper-casing them one character at a time; so does this (a
 /// character whose upper case is longer than one character, like ß, stays as it is).
 pub fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            let mut u = c.to_uppercase();
-            match (u.next(), u.next()) {
-                (Some(x), None) => x,
-                _ => c,
-            }
-        })
-        .collect()
+    if s.is_ascii() {
+        return s.to_ascii_uppercase();
+    }
+    s.chars().map(upper_one).collect()
+}
+
+fn upper_one(c: char) -> char {
+    let mut u = c.to_uppercase();
+    match (u.next(), u.next()) {
+        (Some(x), None) => x,
+        _ => c,
+    }
+}
+
+// Wildcards consume characters. Avoid an intermediate UTF-8 string for each
+// filename and path checked against the job's patterns.
+fn folded_chars(s: &str) -> Vec<char> {
+    if s.is_ascii() {
+        return s.bytes().map(|b| char::from(b.to_ascii_uppercase())).collect();
+    }
+    s.chars().map(upper_one).collect()
 }
 
 /// `*` any run of characters, `?` exactly one; both sides already folded.
@@ -65,7 +77,7 @@ impl Exclusions {
             if p.is_empty() {
                 continue;
             }
-            let f: Vec<char> = fold(p).chars().collect();
+            let f = folded_chars(p);
             if p.contains('\\') { e.paths.push(f) } else { e.names.push(f) }
         }
         e
@@ -74,13 +86,13 @@ impl Exclusions {
     /// Is the entry `name`, at `rel` (its path from the source folder, `a\b\name`), left out?
     pub fn excludes(&self, rel: &str, name: &str) -> bool {
         if !self.names.is_empty() {
-            let n: Vec<char> = fold(name).chars().collect();
+            let n = folded_chars(name);
             if self.names.iter().any(|p| wild(p, &n)) {
                 return true;
             }
         }
         if !self.paths.is_empty() {
-            let r: Vec<char> = fold(rel).chars().collect();
+            let r = folded_chars(rel);
             if self.paths.iter().any(|p| wild(p, &r)) {
                 return true;
             }

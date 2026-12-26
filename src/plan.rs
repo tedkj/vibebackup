@@ -205,15 +205,10 @@ pub fn same(a_size: u64, a_time: u64, b_size: u64, b_time: u64, hour_tolerance: 
     d <= TIME_TOLERANCE || (hour_tolerance && d.abs_diff(3600 * TICKS) <= TIME_TOLERANCE)
 }
 
-fn is_store(rel: &str, name: &str) -> bool {
-    rel.is_empty() && fold(name) == fold(STORE_DIR)
-}
-
-/// A drive's own folders: never copied, never versioned or removed, whatever the exclusions say
-/// (a destination that is a drive root has them too).
-fn is_system(name: &str) -> bool {
-    let f = fold(name);
-    f == "$RECYCLE.BIN" || f == "SYSTEM VOLUME INFORMATION"
+/// Skip the store at the root and the drive's own folders at any depth, on either side.
+/// Use the same folded name as the lookup in the destination.
+fn skip_key(rel: &str, key: &str) -> bool {
+    (rel.is_empty() && key == fold(STORE_DIR)) || matches!(key, "$RECYCLE.BIN" | "SYSTEM VOLUME INFORMATION")
 }
 
 /// Files and bytes in a destination folder that is about to go (counted for the safety limit
@@ -294,10 +289,11 @@ pub fn plan(src: &dyn Lister, dst: &dyn Lister, dst_exists: bool, opt: &Options)
         // The destination by folded name; what is left in it at the end, the source lacks.
         let mut theirs: HashMap<String, Item> = HashMap::with_capacity(dst_items.len());
         for d in dst_items {
-            if is_store(&rel, &d.name) || is_system(&d.name) {
+            let key = fold(&d.name);
+            if skip_key(&rel, &key) {
                 continue;
             }
-            theirs.insert(fold(&d.name), d);
+            theirs.insert(key, d);
         }
 
         src_items.sort_by_cached_key(|i| fold(&i.name));
@@ -306,7 +302,7 @@ pub fn plan(src: &dyn Lister, dst: &dyn Lister, dst_exists: bool, opt: &Options)
         for s in src_items {
             let key = fold(&s.name);
             let path = join(&rel, &s.name);
-            if is_store(&rel, &s.name) || is_system(&s.name) || opt.exclusions.excludes(&path, &s.name) {
+            if skip_key(&rel, &key) || opt.exclusions.excludes(&path, &s.name) {
                 continue;
             }
             // VibeBackup's own temp in the source (`name.<6 hex>.vbtmp`: a restore or Save as killed
@@ -319,8 +315,8 @@ pub fn plan(src: &dyn Lister, dst: &dyn Lister, dst_exists: bool, opt: &Options)
                 p.problems.push((path, "Another entry in this folder has the same name in different letter case; only the first is backed up.".into()));
                 continue;
             }
-            last_key = Some(key.clone());
             let d = theirs.remove(&key);
+            last_key = Some(key);
             if let Some(d) = &d
                 && (d.kind != s.kind || !matches!(d.kind, Kind::File | Kind::Dir))
             {

@@ -58,7 +58,12 @@ pub struct Record {
 impl Record {
     pub fn fail(&mut self, path: &str, reason: String) {
         self.failed += 1;
-        if self.failures.len() < MAX_FAILURES {
+        let kept = self.failures.len();
+        if kept < MAX_FAILURES {
+            // Grow normally until doubling would reserve slots the list can never use.
+            if kept == self.failures.capacity() && kept > MAX_FAILURES / 2 {
+                self.failures.reserve_exact(MAX_FAILURES - kept);
+            }
             self.failures.push(Failure { path: path.to_string(), reason });
         }
     }

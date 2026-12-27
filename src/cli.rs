@@ -5928,6 +5928,34 @@ struct RestoreRec {
     error_state: Option<String>,
 }
 
+/// Only the final write of a live restore gets extra retries. The rename or
+/// cleanup has already happened and must never be repeated to fix history.
+fn save_restore(plans: &guard::OwnFolder, name: &str, r: &RestoreRec, retry_until: Option<Instant>) -> Result<(), AtError> {
+    let body = serde_json::to_vec_pretty(r).map_err(|_| AtError::Io(std::io::ErrorKind::InvalidData.into()))?;
+    let write = || {
+        plans.write(name, &body, true)
+    };
+    let mut result = write();
+    if let Some(deadline) = retry_until {
+        // A reader can outlast the folder writer's roughly 400 ms of retries.
+        // Temporary files can also hit access, sharing or lock violations.
+        for ms in [10, 20, 40, 80] {
+            match &result {
+                Err(AtError::Busy) => {}
+                Err(AtError::Io(e)) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {}
+                _ => break,
+            }
+            let pause = Duration::from_millis(ms);
+            if deadline.saturating_duration_since(Instant::now()) <= pause {
+                break;
+            }
+            std::thread::sleep(pause);
+            result = write();
+        }
+    }
+    result
+}
+
 fn read_restore(plans: &guard::OwnFolder, id: &str) -> Option<RestoreRec> {
     plans.read_capped(&format!("{id}.restore"), MARK_CAP).ok().and_then(|b| serde_json::from_slice(&b).ok())
 }
@@ -5983,7 +6011,7 @@ fn settle_restores(s: &Services) -> usize {
         r.ended_ms = Some((s.now_ms)());
         r.owner_pid = None;
         r.owner_started = None;
-        if plans.write(&format!("{id}.restore"), &serde_json::to_vec_pretty(&r).unwrap_or_default(), true).is_ok() {
+        if save_restore(&plans, &format!("{id}.restore"), &r, None).is_ok() {
             settled += 1;
         }
     }
@@ -6430,7 +6458,8 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
         started_ms: Some((s.now_ms)()),
         ..RestoreRec::default()
     };
-    let save = |r: &RestoreRec| plans.write(&format!("{rid}.restore"), &serde_json::to_vec_pretty(r).unwrap_or_default(), true);
+    let record = format!("{rid}.restore");
+    let save = |r: &RestoreRec| save_restore(&plans, &record, r, None);
     save(&rec).map_err(|e| Failure::new("io", "The restore's record could not be written first, so nothing was written.").with_state("unmarked").with_detail(at_words(&e)))?;
     dev_pause(&s.paths.local_data, "restore-pending");
     let made = AtomicBool::new(false);
@@ -6556,12 +6585,18 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
             rec.error_state = f.state.map(str::to_string);
         }
     }
-    let _ = save(&rec);
+    let note = match save_restore(&plans, &record, &rec, Some(deadline)) {
+        Ok(()) => "",
+        Err(_) => " VibeBackup could not update restore history. The last record may be incomplete.",
+    };
     drop(into);
     // A file renamed aside that could not be put back is named, never lost track of.
-    let bytes = outcome.map_err(|f| match &aside {
-        Some(a) => f.with_items(vec![obj! { "set_aside" => J::Obj(vec![(set_aside_word.to_string(), J::from(a.as_str()))]) }]),
-        None => f,
+    let bytes = outcome.map_err(|mut f| {
+        f.message.push_str(note);
+        match &aside {
+            Some(a) => f.with_items(vec![obj! { "set_aside" => J::Obj(vec![(set_aside_word.to_string(), J::from(a.as_str()))]) }]),
+            None => f,
+        }
     })?;
     let file = to_shown.join(&name);
     let aside_json = aside.map_or(J::Null, |a| J::Obj(vec![(set_aside_word.to_string(), J::from(a))]));
@@ -6572,7 +6607,7 @@ fn restore_cmd(q: &RestoreLine, s: &Services, call: &Call) -> Result<J, Failure>
         (false, false) => "",
     };
     Ok(J::result(
-        format!("{}: an old version ({}) was put back as a checked copy, byte for byte{aside_words}.", named(&job), crate::format::bytes(bytes)),
+        format!("{}: an old version ({}) was put back as a checked copy, byte for byte{aside_words}.{note}", named(&job), crate::format::bytes(bytes)),
         vec![
             ("job", job_ref(&job)),
             ("path", J::from(q.path.clone())),

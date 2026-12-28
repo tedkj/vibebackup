@@ -18,8 +18,8 @@ with a native Slint interface, with no browser engine inside.
 - **Old versions:** before a run replaces or removes a file in the backup, the old copy is moved to
   `.vibebackup\versions\` in the destination and kept 30 days (or 7, 90, 365, forever). Search
   them by name, put one back into the backup, or save a copy anywhere (your source folder too).
-- **Safety limit:** a run that would remove or replace more than 500 files, or more than a quarter
-  of the backup when that is more than 20 files, stops before touching anything and asks you. It
+- **Safety limit:** a run that would remove or replace more than 500 files, or more than 20 files
+  that make up over a quarter of the backup, stops before touching anything and asks you. It
   catches mass changes such as an accidental wipe, but it does not make the backup ransomware-proof:
   keep another copy offline or off-site too.
 - **Careful copies:** each file is copied to a temporary name and renamed into place only when it
